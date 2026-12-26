@@ -1,0 +1,240 @@
+**English** | [简体中文](./README_zh.md)
+
+# desk-pilot-mcp
+
+[![CI](https://github.com/kitty191/desk-pilot-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/kitty191/desk-pilot-mcp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
+[![MCP](https://img.shields.io/badge/MCP-rmcp%203.x-green.svg)](https://modelcontextprotocol.io/)
+
+A fast, single-binary, zero-external-runtime-dependency **Rust Computer Use MCP Server** with native macOS Accessibility UI tree inspection, Retina-aligned logical coordinates, lossless CJK/Unicode input, and deterministic safety guardrails.
+
+Built to plug straight into **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness** over clean, zero-pollution MCP `stdio` JSON-RPC 2.0.
+
+---
+
+## Why `desk-pilot-mcp`?
+
+| Pain Point in Existing Tools | How `desk-pilot-mcp` Solves It |
+| :--- | :--- |
+| **Retina 2x Click Drift** | Every coordinate accepted or returned is strictly **OS 1x Logical Points**. `take_screenshot` downscales physical captures to `--max-image-width` (default `1280px`) JPEG/PNG and attaches exact logical screen bounds so models never guess Retina scaling. |
+| **Slow, Fragile Pixel Guessing** | **Dual-Engine Design**: `get_ui_tree` traverses native macOS `AXUIElement` controls, strips layout containers and hidden elements, and assigns short session refs (`@e1`, `@e2`, …). `click_ref("@e5")` clicks exact control centers 10x faster with zero pixel error. |
+| **Garbled Chinese / IME / Emoji Input** | `type_text` (`mode: "auto"`) detects CJK, Emoji, or multiline text and executes a lossless **backup clipboard → write → wait 30ms → `Cmd+V` → wait 80ms → restore clipboard** pipeline. |
+| **Runaway Automation Risks** | **Deterministic Safety Guardrails**: blocks input whenever sensitive apps (`Keychain Access` / `钥匙串访问`, `1Password`, `Bitwarden`, `Passwords` / `密码`) are frontmost, enforces a **top-left corner `(0..5, 0..5)` physical failsafe**, validates display bounds, applies cooldown/burst rate limiting, and supports `--dry-run`. |
+| **CC Switch / Client Healthcheck Failures** | Strict **stdout zero-pollution**: all tracing logs go exclusively to `stderr` (`RUST_LOG`, default `warn`). Supports full `initialize` → `notifications/initialized` → `ping` → `tools/list` → `tools/call` lifecycle out of the box. |
+| **Heavy Runtime Setup** | Compiles to a single self-contained native Rust binary — no Python, Node.js, Playwright, or Electron runtime required. |
+
+---
+
+## Architecture
+
+```text
++-------------------------------------------------------------------------+
+|   MCP Clients: CC Switch / Antigravity / Claude Code / Codex / Harness  |
++------------------------------------+------------------------------------+
+                                     |
+                    stdio JSON-RPC 2.0 (stdout = protocol ONLY)
+                    tracing logs -> stderr (RUST_LOG=warn|info|debug)
+                                     v
++-------------------------------------------------------------------------+
+|                    desk-pilot-mcp (Single Rust Binary)                  |
+|                                                                         |
+|  +-------------------------------------------------------------------+  |
+|  |  rmcp 3.x ServerHandler & Tool Router (10 Typed JSON-Schema Tools)|  |
+|  +---------------------------------+---------------------------------+  |
+|                                    v                                    |
+|  +-------------------------------------------------------------------+  |
+|  |                 Deterministic Safety Guardrails                   |  |
+|  |  [Sensitive App Blocklist] [Corner Failsafe] [Bounds] [Cooldown]  |  |
+|  +-----------------+-------------------------------+-----------------+  |
+|                    |                               |                    |
+|        +-----------v-----------+       +-----------v-----------+        |
+|        |  Accessibility Engine |       |  Vision & Input Engine|        |
+|        |  - AXUIElement walker |       |  - Retina 1x coords   |        |
+|        |  - Depth/node pruning |       |  - Scaled JPEG/PNG    |        |
+|        |  - @e1..@eN ref cache |       |  - CJK clipboard flow |        |
+|        +-----------+-----------+       +-----------+-----------+        |
+|                    +---------------+---------------+                    |
+|                                    v                                    |
+|  +-------------------------------------------------------------------+  |
+|  |                    PlatformBackend Trait                          |  |
+|  |  macOS: CoreGraphics + ApplicationServices + arboard + screencap  |  |
+|  |  Linux / Windows: Graceful fallback backend (CI & --dry-run)      |  |
+|  +-------------------------------------------------------------------+  |
++-------------------------------------------------------------------------+
+```
+
+---
+
+## Quick Start
+
+### 1. Build the Release Binary
+
+```bash
+git clone https://github.com/kitty191/desk-pilot-mcp.git
+cd desk-pilot-mcp
+cargo build --release
+```
+
+The standalone binary is produced at:
+
+```bash
+./target/release/desk-pilot-mcp
+```
+
+### 2. Run Environment & Permission Diagnostics (`doctor`)
+
+```bash
+./target/release/desk-pilot-mcp doctor
+# Machine-readable JSON output:
+./target/release/desk-pilot-mcp doctor --json
+```
+
+`doctor` checks macOS **Accessibility** (`AXIsProcessTrusted()`) and **Screen Recording** (`CGPreflightScreenCaptureAccess()`), prints active displays with logical resolution & Retina scale factor, and exits with code `0` when ready or `1` if permissions are missing.
+
+#### Granting macOS Permissions
+
+If `doctor` reports missing permissions, open **System Settings → Privacy & Security**:
+
+1. **Accessibility** (`系统设置 → 隐私与安全性 → 辅助功能`)
+2. **Screen & System Audio Recording** (`系统设置 → 隐私与安全性 → 录屏与系统录音`)
+
+> **Important:** Grant permissions to the **host application that launches `desk-pilot-mcp`** (e.g. `Terminal`, `iTerm2`, `CC Switch`, `Antigravity`, `Claude Code`, or `Codex`), then restart that host app for macOS TCC changes to take effect.
+
+---
+
+## CLI Reference
+
+Running `desk-pilot-mcp` with no subcommand starts the `stdio` MCP server directly (equivalent to `desk-pilot-mcp serve`), so you can paste the binary path directly into any MCP client.
+
+```text
+desk-pilot-mcp [OPTIONS] [COMMAND]
+
+Commands:
+  serve     Start the MCP server over stdio (default when omitted)
+  doctor    Check OS permissions, displays, Retina scaling, and host readiness
+  version   Print version and exit
+
+Serve Options:
+  --dry-run                Intercept all mutating actions and return planned JSON
+  --max-image-width <PX>   Max screenshot width in pixels [default: 1280]
+  --block-app <APP_NAME>   Additional app name to block from input (repeatable)
+  --disable-failsafe       Disable the top-left corner (0..5, 0..5) cursor failsafe
+  --allow-sensitive        Disable the default sensitive app blocklist
+```
+
+---
+
+## MCP Tools (10 Core Tools)
+
+| Tool | Kind | Key Parameters | Description |
+| :--- | :--- | :--- | :--- |
+| `get_system_info` | Read-only | *(none)* | Returns OS, active displays (logical bounds & Retina scale factor), cursor position, frontmost app, and permission state. |
+| `list_windows` | Read-only | *(none)* | Lists visible onscreen windows with `window_id`, `app_name`, `pid`, `title`, logical `bounds`, `is_minimized`, and `is_frontmost`. |
+| `focus_app` | Action | `app_name`, `launch_if_closed?` | Brings an app to the foreground, optionally launching it if closed. |
+| `get_ui_tree` | Read-only | `app_name?`, `max_depth?` (8), `max_nodes?` (150) | Walks the native Accessibility tree, filters out pure containers/hidden/zero-size elements, and caches `@e1..@eN` refs. |
+| `click_ref` | Action | `ref_id`, `button?` (`left`/`right`), `clicks?` (`1`/`2`) | Clicks the cached logical center of a `@eN` element from the last `get_ui_tree` call and returns actual click coordinates. |
+| `take_screenshot` | Read-only | `app_name?`, `region?` (`{x,y,w,h}`), `max_width?`, `format?` (`jpeg`/`png`) | Captures primary screen, region, or app window; returns MCP `image` block + logical coordinate metadata. |
+| `mouse_action` | Action | `action` (`move`/`click`/`double_click`/`right_click`/`drag`), `x`, `y`, `end_x?`, `end_y?` | Executes mouse operations in OS 1x logical screen points with display bounds checking. |
+| `scroll` | Action | `x`, `y`, `delta_x`, `delta_y` | Moves cursor to logical `(x, y)` and smoothly scrolls by pixel deltas. |
+| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?` | Inputs UTF-8 text; `auto` uses lossless clipboard paste + restore for CJK, Emoji, and multiline strings. |
+| `press_hotkey` | Action | `keys: string[]` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`). Rejects invalid keys. |
+
+---
+
+## Client Setup Guides
+
+Replace `/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp` with the actual absolute path on your machine.
+
+### CC Switch
+
+Add a new **stdio** MCP server in CC Switch:
+
+```json
+{
+  "mcpServers": {
+    "desk-pilot": {
+      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+### Antigravity
+
+Add to your Antigravity MCP configuration (`mcp_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "desk-pilot": {
+      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+### Claude Code
+
+Using the CLI:
+
+```bash
+claude mcp add desk-pilot -- /ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp serve
+```
+
+Or in `.mcp.json` / `~/.claude.json`:
+
+```json
+{
+  "mcpServers": {
+    "desk-pilot": {
+      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+### OpenAI Codex
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.desk-pilot]
+command = "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp"
+args = ["serve"]
+```
+
+### DeepSeek Harness / Dry-Run Safe Testing
+
+To test safely without sending real mouse/keyboard input:
+
+```json
+{
+  "mcpServers": {
+    "desk-pilot": {
+      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
+      "args": ["serve", "--dry-run"]
+    }
+  }
+}
+```
+
+---
+
+## Development & Testing
+
+```bash
+# Format, lint with zero warnings, and run all unit + stdio JSON-RPC E2E tests
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+```
+
+---
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
