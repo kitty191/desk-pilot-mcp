@@ -1,5 +1,6 @@
 #![cfg(target_os = "macos")]
 
+use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::io::Write;
 use std::path::PathBuf;
@@ -11,7 +12,7 @@ use std::time::{Duration, Instant};
 use crate::coords::{DisplayInfo, Point, Rect, split_scroll_deltas};
 use crate::platform::{
     AppIdentity, CapturedImage, MouseButton, PermissionStatus, PlatformBackend, PlatformError,
-    ScreenshotTarget, WindowInfo,
+    ScreenshotTarget, WindowInfo, looks_like_stage_manager_thumbnail, select_best_window_index,
 };
 use crate::safety::{ModifierKey, NormalizedHotkey};
 use crate::ui_tree::{RawUiNode, UiTreeSnapshot, prune_ui_tree};
@@ -215,6 +216,12 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
+unsafe extern "C" {
+    /// Returns live process IDs directly from the macOS kernel (`libproc` / `libSystem`),
+    /// avoiding `NSWorkspace.runningApplications` which freezes without a main `NSRunLoop`.
+    fn proc_listallpids(buffer: *mut c_void, buffersize: i32) -> i32;
+}
+
 /// RAII Objective-C autorelease pool guard so worker threads never leak temporary NSObjects.
 struct AutoreleasePool(*mut c_void);
 
@@ -358,12 +365,6 @@ unsafe fn msg_send_0_isize(obj: ObjcId, sel: ObjcSel) -> isize {
     unsafe { f(obj, sel) }
 }
 
-unsafe fn msg_send_0_usize(obj: ObjcId, sel: ObjcSel) -> usize {
-    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(obj, sel) }
-}
-
 unsafe fn msg_send_0_i8(obj: ObjcId, sel: ObjcSel) -> i8 {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> i8 =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
@@ -378,12 +379,6 @@ unsafe fn msg_send_0_cstr(obj: ObjcId, sel: ObjcSel) -> *const c_char {
 
 unsafe fn msg_send_1_i32_id(obj: ObjcId, sel: ObjcSel, arg: i32) -> ObjcId {
     let f: unsafe extern "C" fn(ObjcId, ObjcSel, i32) -> ObjcId =
-        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
-    unsafe { f(obj, sel, arg) }
-}
-
-unsafe fn msg_send_1_usize_id(obj: ObjcId, sel: ObjcSel, arg: usize) -> ObjcId {
-    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     unsafe { f(obj, sel, arg) }
 }
@@ -453,44 +448,49 @@ unsafe fn running_app_from_ns(ns_app: ObjcId) -> Option<RunningAppInfo> {
     })
 }
 
-fn ns_workspace_frontmost_app() -> Option<RunningAppInfo> {
+/// Queries LaunchServices LIVE for a specific PID via
+/// `[NSRunningApplication runningApplicationWithProcessIdentifier:pid]`.
+/// Unlike `NSWorkspace.sharedWorkspace.runningApplications` / `frontmostApplication`,
+/// per-PID lookup does not depend on a running AppKit main `NSRunLoop`.
+fn ns_running_app_for_pid(pid: u32) -> Option<RunningAppInfo> {
+    if pid == 0 {
+        return None;
+    }
     let _pool = AutoreleasePool::push();
-    let cls = unsafe { objc_class(c"NSWorkspace") };
+    let cls = unsafe { objc_class(c"NSRunningApplication") };
     if cls.is_null() {
         return None;
     }
-    let ws = unsafe { msg_send_0_id(cls, objc_sel(c"sharedWorkspace")) };
-    if ws.is_null() {
-        return None;
-    }
-    let front = unsafe { msg_send_0_id(ws, objc_sel(c"frontmostApplication")) };
-    unsafe { running_app_from_ns(front) }
+    let app = unsafe {
+        msg_send_1_i32_id(
+            cls,
+            objc_sel(c"runningApplicationWithProcessIdentifier:"),
+            pid as i32,
+        )
+    };
+    unsafe { running_app_from_ns(app) }
 }
 
-fn ns_workspace_running_apps() -> Vec<RunningAppInfo> {
-    let _pool = AutoreleasePool::push();
-    let cls = unsafe { objc_class(c"NSWorkspace") };
-    if cls.is_null() {
+/// Lists all live kernel PIDs via `proc_listallpids`.
+fn list_all_live_pids() -> Vec<u32> {
+    let count_hint = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if count_hint <= 0 {
         return Vec::new();
     }
-    let ws = unsafe { msg_send_0_id(cls, objc_sel(c"sharedWorkspace")) };
-    if ws.is_null() {
+    let capacity = (count_hint as usize).saturating_add(64);
+    let mut pids = vec![0i32; capacity];
+    let byte_len = (pids.len() * std::mem::size_of::<i32>()) as i32;
+    let filled = unsafe { proc_listallpids(pids.as_mut_ptr().cast(), byte_len) };
+    if filled <= 0 {
         return Vec::new();
     }
-    let arr = unsafe { msg_send_0_id(ws, objc_sel(c"runningApplications")) };
-    if arr.is_null() {
-        return Vec::new();
-    }
-    let count = unsafe { msg_send_0_usize(arr, objc_sel(c"count")) };
-    let sel_obj_at = unsafe { objc_sel(c"objectAtIndex:") };
-    let mut apps = Vec::with_capacity(count);
-    for idx in 0..count {
-        let item = unsafe { msg_send_1_usize_id(arr, sel_obj_at, idx) };
-        if let Some(info) = unsafe { running_app_from_ns(item) } {
-            apps.push(info);
-        }
-    }
-    apps
+    let count = (filled as usize).min(pids.len());
+    pids[..count]
+        .iter()
+        .copied()
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .collect()
 }
 
 fn ns_activate_running_pid(pid: u32) -> Option<RunningAppInfo> {
@@ -800,10 +800,34 @@ fn is_internal_compositor_owner(owner: &str) -> bool {
     matches!(owner, "WindowManager" | "Window Server")
 }
 
-/// Heuristic for detecting a macOS Stage Manager left-edge thumbnail strip window
-/// (tiny shrunk window pinned near x <= 24 with small dimensions).
-fn looks_like_stage_manager_thumbnail(bounds: Rect) -> bool {
-    bounds.x <= 24.0 && bounds.width <= 165.0 && bounds.height <= 185.0
+fn match_running_apps(apps: &[RunningAppInfo], q_lower: &str) -> Option<AppIdentity> {
+    // Priority 1: Exact match among regular GUI apps.
+    if let Some(app) = apps
+        .iter()
+        .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_exact(q_lower))
+    {
+        return Some(app.to_identity());
+    }
+    // Priority 2: Exact match among accessory apps.
+    if let Some(app) = apps
+        .iter()
+        .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_exact(q_lower))
+    {
+        return Some(app.to_identity());
+    }
+    // Priority 3: Substring match among regular GUI apps.
+    if let Some(app) = apps.iter().find(|a| {
+        a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_contains(q_lower)
+    }) {
+        return Some(app.to_identity());
+    }
+    // Priority 4: Substring match among accessory apps.
+    if let Some(app) = apps.iter().find(|a| {
+        a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_contains(q_lower)
+    }) {
+        return Some(app.to_identity());
+    }
+    None
 }
 
 /// Native macOS backend powered by CoreGraphics, ApplicationServices (`AXUIElement`),
@@ -926,46 +950,51 @@ impl MacOsBackend {
         Ok(windows)
     }
 
-    /// Finds a running macOS application matching localized name (e.g. `"计算器"`),
+    /// Finds a live running macOS application matching localized name (e.g. `"计算器"`),
     /// canonical English `.app` bundle name (e.g. `"Calculator"`), or bundle ID
     /// (e.g. `"com.apple.calculator"`).
+    ///
+    /// Queries live `CGWindowListCopyWindowInfo` PIDs first (<1ms fast path), then falls back
+    /// to live kernel PIDs via `proc_listallpids` + per-PID `NSRunningApplication` lookup so
+    /// newly launched or zero-window apps are discovered immediately without a main `NSRunLoop`.
     fn find_running_app(&self, query: &str) -> Result<Option<AppIdentity>, PlatformError> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(None);
         }
 
-        let running = ns_workspace_running_apps();
-        // Priority 1: Exact match among regular GUI apps.
-        if let Some(app) = running
-            .iter()
-            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_exact(&q))
-        {
-            return Ok(Some(app.to_identity()));
+        // Fast path (<1ms): inspect unique PIDs from live WindowServer window list.
+        let all_windows = self.query_windows(false)?;
+        let mut seen_pids = HashSet::new();
+        let mut window_apps = Vec::new();
+        for w in &all_windows {
+            if seen_pids.insert(w.pid)
+                && let Some(info) = ns_running_app_for_pid(w.pid)
+            {
+                window_apps.push(info);
+            }
         }
-        // Priority 2: Exact match among accessory apps.
-        if let Some(app) = running
-            .iter()
-            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_exact(&q))
-        {
-            return Ok(Some(app.to_identity()));
-        }
-        // Priority 3: Substring match among regular GUI apps.
-        if let Some(app) = running
-            .iter()
-            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_contains(&q))
-        {
-            return Ok(Some(app.to_identity()));
-        }
-        // Priority 4: Substring match among accessory apps.
-        if let Some(app) = running.iter().find(|a| {
-            a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_contains(&q)
-        }) {
-            return Ok(Some(app.to_identity()));
+        if let Some(matched) = match_running_apps(&window_apps, &q) {
+            return Ok(Some(matched));
         }
 
-        // Fallback: search CGWindowList owner names for non-bundle GUI processes.
-        let all_windows = self.query_windows(false)?;
+        // Complete live path: scan kernel PIDs via `proc_listallpids` to catch freshly launched
+        // apps before their first window appears and running GUI apps with 0 open windows.
+        let mut extra_apps = Vec::new();
+        for pid in list_all_live_pids() {
+            if seen_pids.insert(pid)
+                && let Some(info) = ns_running_app_for_pid(pid)
+                && (info.activation_policy == NS_ACTIVATION_POLICY_REGULAR
+                    || info.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY)
+            {
+                extra_apps.push(info);
+            }
+        }
+        if let Some(matched) = match_running_apps(&extra_apps, &q) {
+            return Ok(Some(matched));
+        }
+
+        // Final fallback: direct CGWindowList owner name match for non-bundle GUI processes.
         if let Some(w) = all_windows.iter().find(|w| w.app_name.to_lowercase() == q) {
             return Ok(Some(AppIdentity {
                 name: w.app_name.clone(),
@@ -1219,33 +1248,33 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn get_frontmost_app(&self) -> Result<Option<AppIdentity>, PlatformError> {
-        // Primary path: AppKit NSWorkspace.sharedWorkspace.frontmostApplication
-        // (permission-free, sub-millisecond, includes canonical bundle_id).
-        if let Some(info) = ns_workspace_frontmost_app() {
-            return Ok(Some(info.to_identity()));
-        }
-
-        // Secondary path: Accessibility focused application when trusted.
+        // Primary path (live, zero RunLoop cache): Accessibility focused application PID,
+        // enriched via per-PID `NSRunningApplication` for canonical `localizedName` + `bundle_id`.
         if unsafe { AXIsProcessTrusted() }
             && let Some(sys) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() })
             && let Some(focused) = unsafe { ax_copy_attr(sys.as_ptr(), "AXFocusedApplication") }
         {
             let mut pid: i32 = 0;
             let err = unsafe { AXUIElementGetPid(focused.as_ptr(), &raw mut pid) };
-            if err == K_AX_ERROR_SUCCESS
-                && pid > 0
-                && let Some(name) = unsafe { ax_get_string(focused.as_ptr(), "AXTitle") }
-                && !name.trim().is_empty()
-            {
-                return Ok(Some(AppIdentity {
-                    name,
-                    pid: pid as u32,
-                    bundle_id: None,
-                }));
+            if err == K_AX_ERROR_SUCCESS && pid > 0 {
+                let pid_u32 = pid as u32;
+                if let Some(info) = ns_running_app_for_pid(pid_u32) {
+                    return Ok(Some(info.to_identity()));
+                }
+                if let Some(name) = unsafe { ax_get_string(focused.as_ptr(), "AXTitle") }
+                    && !name.trim().is_empty()
+                {
+                    return Ok(Some(AppIdentity {
+                        name,
+                        pid: pid_u32,
+                        bundle_id: None,
+                    }));
+                }
             }
         }
 
-        // Final fallback: top layer-0 onscreen window in front-to-back z-order.
+        // Permission-free live fallback: top layer-0 onscreen window in front-to-back Z-order,
+        // enriched via per-PID `NSRunningApplication`.
         let options =
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
         let Some(arr) =
@@ -1274,6 +1303,9 @@ impl PlatformBackend for MacOsBackend {
             }
             let pid = unsafe { cf_number_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }
                 .unwrap_or(0) as u32;
+            if let Some(info) = ns_running_app_for_pid(pid) {
+                return Ok(Some(info.to_identity()));
+            }
             return Ok(Some(AppIdentity {
                 name: owner,
                 pid,
@@ -1337,8 +1369,8 @@ impl PlatformBackend for MacOsBackend {
             )));
         }
 
-        // Poll until the newly launched app registers in NSWorkspace, then activate & verify focus.
-        let launch_deadline = Instant::now() + Duration::from_millis(2500);
+        // Poll until the newly launched app appears in live OS process/window lists, then activate & verify focus.
+        let launch_deadline = Instant::now() + Duration::from_millis(3000);
         while Instant::now() < launch_deadline {
             if let Some(launched) = self.find_running_app(trimmed)? {
                 return self.activate_and_verify_pid(launched.pid);
@@ -1347,7 +1379,7 @@ impl PlatformBackend for MacOsBackend {
         }
 
         Err(PlatformError::OsError(format!(
-            "Launched '{trimmed}', but the application did not register in NSWorkspace within 2.5s."
+            "Launched '{trimmed}', but the application process did not appear within 3.0s."
         )))
     }
 
@@ -1495,22 +1527,9 @@ impl PlatformBackend for MacOsBackend {
                         .collect();
                 }
 
-                // Prefer frontmost, non-Stage-Manager-thumbnail, largest-area window.
-                let win = candidates
-                    .into_iter()
-                    .max_by(|a, b| {
-                        let a_key = (
-                            a.is_frontmost,
-                            !looks_like_stage_manager_thumbnail(a.bounds),
-                            (a.bounds.width * a.bounds.height) as i64,
-                        );
-                        let b_key = (
-                            b.is_frontmost,
-                            !looks_like_stage_manager_thumbnail(b.bounds),
-                            (b.bounds.width * b.bounds.height) as i64,
-                        );
-                        a_key.cmp(&b_key)
-                    })
+                // Prefer frontmost, non-Stage-Manager-thumbnail, largest-area, and earliest Z-order window.
+                let win = select_best_window_index(&candidates)
+                    .map(|idx| candidates[idx])
                     .ok_or_else(|| {
                         PlatformError::NotFound(format!(
                             "No visible onscreen window found for application '{app_name}'"

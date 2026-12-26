@@ -162,6 +162,32 @@ pub trait PlatformBackend: Send + Sync + 'static {
     }
 }
 
+/// Heuristic for detecting a macOS Stage Manager left-edge thumbnail strip window
+/// (tiny shrunk window pinned near x <= 24 with small dimensions).
+#[allow(dead_code)]
+pub fn looks_like_stage_manager_thumbnail(bounds: Rect) -> bool {
+    bounds.x <= 24.0 && bounds.width <= 165.0 && bounds.height <= 185.0
+}
+
+/// Selects the best onscreen window from front-to-back Z-ordered candidates:
+/// prioritizes frontmost flag, non-Stage-Manager-thumbnail geometry, largest area,
+/// and earliest Z-order (`Reverse(z_idx)`) to break ties cleanly.
+#[allow(dead_code)]
+pub fn select_best_window_index(candidates: &[&WindowInfo]) -> Option<usize> {
+    candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(z_idx, w)| {
+            (
+                w.is_frontmost,
+                !looks_like_stage_manager_thumbnail(w.bounds),
+                (w.bounds.width * w.bounds.height) as i64,
+                std::cmp::Reverse(*z_idx),
+            )
+        })
+        .map(|(z_idx, _)| z_idx)
+}
+
 /// Instantiates the default native platform backend for the current OS.
 pub fn default_backend() -> Arc<dyn PlatformBackend> {
     #[cfg(target_os = "macos")]
@@ -519,5 +545,49 @@ impl PlatformBackend for MockBackend {
             .unwrap()
             .push(RecordedAction::ClipboardSet(text.to_string()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selects_front_z_order_window_on_same_size_ties_and_avoids_stage_manager_thumbnails() {
+        let front_doc = WindowInfo {
+            window_id: 202,
+            app_name: "文本编辑".to_string(),
+            pid: 7769,
+            title: "未命名2".to_string(),
+            bounds: Rect::new(250.0, 100.0, 586.0, 488.0),
+            is_minimized: false,
+            is_frontmost: false,
+        };
+        let rear_doc = WindowInfo {
+            window_id: 201,
+            app_name: "文本编辑".to_string(),
+            pid: 7769,
+            title: "未命名".to_string(),
+            bounds: Rect::new(221.0, 71.0, 586.0, 488.0),
+            is_minimized: false,
+            is_frontmost: false,
+        };
+        let stage_thumb = WindowInfo {
+            window_id: 200,
+            app_name: "文本编辑".to_string(),
+            pid: 7769,
+            title: "Thumb".to_string(),
+            bounds: Rect::new(16.0, 228.0, 78.0, 108.0),
+            is_minimized: false,
+            is_frontmost: false,
+        };
+
+        // Same-size tiebreaker must choose earliest Z-order (index 0: 未命名2).
+        let same_size = [&front_doc, &rear_doc];
+        assert_eq!(select_best_window_index(&same_size), Some(0));
+
+        // Even if a Stage Manager thumbnail appeared first, full-size window wins.
+        let with_thumb = [&stage_thumb, &front_doc, &rear_doc];
+        assert_eq!(select_best_window_index(&with_thumb), Some(1));
     }
 }
