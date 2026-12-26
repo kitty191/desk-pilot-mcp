@@ -374,6 +374,34 @@ pub fn validate_region_in_displays(
     Ok(region)
 }
 
+/// Splits a scroll delta `(delta_x, delta_y)` into smooth incremental pixel steps whose
+/// integer components sum exactly to `(delta_x, delta_y)`.
+#[allow(dead_code)]
+pub fn split_scroll_deltas(delta_x: i32, delta_y: i32) -> Vec<(i32, i32)> {
+    if delta_x == 0 && delta_y == 0 {
+        return Vec::new();
+    }
+    let max_abs = delta_x.saturating_abs().max(delta_y.saturating_abs());
+    let steps = if max_abs <= 40 {
+        1usize
+    } else {
+        (max_abs / 30).clamp(2, 8) as usize
+    };
+    let steps_i32 = steps as i32;
+    let base_x = delta_x / steps_i32;
+    let rem_x = delta_x % steps_i32;
+    let base_y = delta_y / steps_i32;
+    let rem_y = delta_y % steps_i32;
+
+    let mut out = Vec::with_capacity(steps);
+    for i in 0..steps_i32 {
+        let sx = base_x + if i < rem_x.abs() { rem_x.signum() } else { 0 };
+        let sy = base_y + if i < rem_y.abs() { rem_y.signum() } else { 0 };
+        out.push((sx, sy));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +522,18 @@ mod tests {
             validate_region_in_displays(Rect::new(0.0, 0.0, 0.0, 100.0), &displays),
             Err(CoordError::InvalidDimensions { .. })
         ));
+    }
+
+    #[test]
+    fn splits_scroll_deltas_into_exact_smooth_steps() {
+        assert!(split_scroll_deltas(0, 0).is_empty());
+        assert_eq!(split_scroll_deltas(0, -25), vec![(0, -25)]);
+
+        let steps = split_scroll_deltas(17, -120);
+        assert!(steps.len() >= 2 && steps.len() <= 8);
+        let sum_x: i32 = steps.iter().map(|(x, _)| *x).sum();
+        let sum_y: i32 = steps.iter().map(|(_, y)| *y).sum();
+        assert_eq!(sum_x, 17);
+        assert_eq!(sum_y, -120);
     }
 }

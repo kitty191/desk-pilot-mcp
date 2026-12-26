@@ -218,9 +218,18 @@ pub struct UiRefCache {
     snapshot: Option<CachedSnapshot>,
 }
 
+/// Resolved UI element together with the owning application snapshot metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedUiRef {
+    pub element: UiElementRef,
+    pub app_name: String,
+    pub pid: u32,
+}
+
 #[derive(Debug)]
 struct CachedSnapshot {
     app_name: String,
+    pid: u32,
     captured_at: Instant,
     refs: HashMap<String, UiElementRef>,
     count: usize,
@@ -243,6 +252,7 @@ impl UiRefCache {
         }
         self.snapshot = Some(CachedSnapshot {
             app_name: snapshot.app_name.clone(),
+            pid: snapshot.pid,
             captured_at: now,
             count: snapshot.elements.len(),
             refs,
@@ -250,16 +260,33 @@ impl UiRefCache {
     }
 
     /// Resolves a reference ID (e.g. `"@e5"`) into its cached `UiElementRef`.
+    #[allow(dead_code)]
     pub fn resolve(&self, raw_ref_id: &str) -> Result<UiElementRef, UiTreeError> {
-        self.resolve_at(raw_ref_id, Instant::now(), REF_CACHE_TTL)
+        self.resolve_with_owner(raw_ref_id).map(|r| r.element)
     }
 
+    /// Resolves a reference ID together with its owning application name and PID.
+    pub fn resolve_with_owner(&self, raw_ref_id: &str) -> Result<ResolvedUiRef, UiTreeError> {
+        self.resolve_with_owner_at(raw_ref_id, Instant::now(), REF_CACHE_TTL)
+    }
+
+    #[allow(dead_code)]
     pub fn resolve_at(
         &self,
         raw_ref_id: &str,
         now: Instant,
         ttl: Duration,
     ) -> Result<UiElementRef, UiTreeError> {
+        self.resolve_with_owner_at(raw_ref_id, now, ttl)
+            .map(|r| r.element)
+    }
+
+    pub fn resolve_with_owner_at(
+        &self,
+        raw_ref_id: &str,
+        now: Instant,
+        ttl: Duration,
+    ) -> Result<ResolvedUiRef, UiTreeError> {
         let trimmed = raw_ref_id.trim();
         let normalized = if trimmed.starts_with("@e")
             && trimmed[2..].chars().all(|c| c.is_ascii_digit())
@@ -282,7 +309,7 @@ impl UiRefCache {
             });
         }
 
-        cached.refs.get(&normalized).cloned().ok_or_else(|| {
+        let element = cached.refs.get(&normalized).cloned().ok_or_else(|| {
             let valid_range = if cached.count == 0 {
                 "none".to_string()
             } else {
@@ -293,6 +320,12 @@ impl UiRefCache {
                 app_name: cached.app_name.clone(),
                 valid_range,
             }
+        })?;
+
+        Ok(ResolvedUiRef {
+            element,
+            app_name: cached.app_name.clone(),
+            pid: cached.pid,
         })
     }
 }

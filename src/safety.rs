@@ -17,12 +17,22 @@ pub const DEFAULT_BURST_LIMIT: usize = 60;
 /// Default sliding window duration for burst rate limiting.
 pub const DEFAULT_BURST_WINDOW: Duration = Duration::from_secs(2);
 
+/// Default sensitive macOS bundle identifiers blocked unless `--allow-sensitive` is passed.
+pub const DEFAULT_SENSITIVE_BUNDLE_IDS: &[&str] = &[
+    "com.apple.keychainaccess",
+    "com.apple.passwords",
+    "com.1password",
+    "com.agilebits.onepassword",
+    "com.bitwarden",
+];
+
 #[derive(Debug, Error, PartialEq)]
 pub enum SafetyError {
     #[error(
-        "Blocked by safety policy: active application '{app_name}' matches blocked rule '{matched_rule}'. Use --allow-sensitive only if you explicitly want to permit sensitive apps."
+        "Blocked by safety policy: {context} '{app_name}' matches blocked rule '{matched_rule}'. Use --allow-sensitive only if you explicitly want to permit sensitive apps."
     )]
     BlockedApp {
+        context: &'static str,
         app_name: String,
         matched_rule: String,
     },
@@ -45,21 +55,77 @@ pub enum SafetyError {
 }
 
 /// Checks whether automated input is permitted for the given frontmost application name.
+#[allow(dead_code)]
 pub fn check_app_allowed(
     frontmost_app: Option<&str>,
     config: &ServerConfig,
 ) -> Result<(), SafetyError> {
-    let Some(app_name) = frontmost_app.map(str::trim).filter(|s| !s.is_empty()) else {
+    check_app_with_context("active application", frontmost_app, None, config)
+}
+
+/// Checks whether automated input is permitted for an active application by name and optional bundle ID.
+pub fn check_active_app_allowed(
+    app_name: Option<&str>,
+    bundle_id: Option<&str>,
+    config: &ServerConfig,
+) -> Result<(), SafetyError> {
+    check_app_with_context("active application", app_name, bundle_id, config)
+}
+
+/// Checks whether targeting/focusing a given application name or bundle ID is permitted.
+pub fn check_target_app_allowed(
+    app_name: Option<&str>,
+    bundle_id: Option<&str>,
+    config: &ServerConfig,
+) -> Result<(), SafetyError> {
+    check_app_with_context("target application", app_name, bundle_id, config)
+}
+
+fn check_app_with_context(
+    context: &'static str,
+    app_name: Option<&str>,
+    bundle_id: Option<&str>,
+    config: &ServerConfig,
+) -> Result<(), SafetyError> {
+    let trimmed_name = app_name.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed_bundle = bundle_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if !config.allow_sensitive
+        && let Some(bid) = trimmed_bundle
+    {
+        let bid_lower = bid.to_lowercase();
+        for &sensitive_bid in DEFAULT_SENSITIVE_BUNDLE_IDS {
+            if bid_lower == sensitive_bid || bid_lower.starts_with(&format!("{sensitive_bid}.")) {
+                return Err(SafetyError::BlockedApp {
+                    context,
+                    app_name: trimmed_name.unwrap_or(bid).to_string(),
+                    matched_rule: sensitive_bid.to_string(),
+                });
+            }
+        }
+    }
+
+    let Some(name) = trimmed_name else {
         return Ok(());
     };
-    let candidate = app_name.to_lowercase();
+    let candidate = name.to_lowercase();
 
     if !config.allow_sensitive {
         for &sensitive in DEFAULT_SENSITIVE_APPS {
             if matches_sensitive_rule(&candidate, sensitive) {
                 return Err(SafetyError::BlockedApp {
-                    app_name: app_name.to_string(),
+                    context,
+                    app_name: name.to_string(),
                     matched_rule: sensitive.to_string(),
+                });
+            }
+        }
+        for &sensitive_bid in DEFAULT_SENSITIVE_BUNDLE_IDS {
+            if candidate == sensitive_bid || candidate.starts_with(&format!("{sensitive_bid}.")) {
+                return Err(SafetyError::BlockedApp {
+                    context,
+                    app_name: name.to_string(),
+                    matched_rule: sensitive_bid.to_string(),
                 });
             }
         }
@@ -67,9 +133,14 @@ pub fn check_app_allowed(
 
     for custom in &config.blocked_apps {
         let pattern = custom.trim().to_lowercase();
-        if !pattern.is_empty() && (candidate == pattern || candidate.contains(&pattern)) {
+        if !pattern.is_empty()
+            && (candidate == pattern
+                || candidate.contains(&pattern)
+                || trimmed_bundle.is_some_and(|b| b.to_lowercase().contains(&pattern)))
+        {
             return Err(SafetyError::BlockedApp {
-                app_name: app_name.to_string(),
+                context,
+                app_name: name.to_string(),
                 matched_rule: custom.clone(),
             });
         }
@@ -386,6 +457,18 @@ mod tests {
                 "expected '{allowed}' to be allowed"
             );
         }
+
+        // Bundle ID matching blocks sensitive apps regardless of localized display name.
+        let bid_err = check_active_app_allowed(
+            Some("キーチェーンアクセス"),
+            Some("com.apple.keychainaccess"),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(bid_err.to_string().contains("active application"));
+
+        let target_err = check_target_app_allowed(Some("Keychain Access"), None, &cfg).unwrap_err();
+        assert!(target_err.to_string().contains("target application"));
     }
 
     #[test]
