@@ -80,6 +80,10 @@ impl PlatformBackend for FallbackBackend {
         Err(self.unsupported("focus_app"))
     }
 
+    fn focus_pid(&self, _pid: u32) -> Result<AppIdentity, PlatformError> {
+        Err(self.unsupported("focus_pid"))
+    }
+
     fn read_ui_tree(
         &self,
         _app_name: Option<&str>,

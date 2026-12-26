@@ -35,6 +35,8 @@ impl PermissionStatus {
 pub struct AppIdentity {
     pub name: String,
     pub pid: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
 }
 
 /// Visible window metadata returned by `list_windows`.
@@ -111,6 +113,9 @@ pub trait PlatformBackend: Send + Sync + 'static {
         launch_if_closed: bool,
     ) -> Result<AppIdentity, PlatformError>;
 
+    /// Activates an already-running application by its OS process ID.
+    fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError>;
+
     fn read_ui_tree(
         &self,
         app_name: Option<&str>,
@@ -177,6 +182,7 @@ pub enum RecordedAction {
         app_name: String,
         launch_if_closed: bool,
     },
+    FocusPid(u32),
     MouseMove {
         x: f64,
         y: f64,
@@ -277,6 +283,7 @@ impl MockBackend {
             frontmost_app: Mutex::new(Some(AppIdentity {
                 name: "DemoApp".to_string(),
                 pid: 4242,
+                bundle_id: Some("com.example.demo".to_string()),
             })),
             windows: Mutex::new(windows),
             raw_ui_nodes: Mutex::new(raw_ui_nodes),
@@ -339,6 +346,29 @@ impl PlatformBackend for MockBackend {
         let identity = AppIdentity {
             name: app_name.to_string(),
             pid: 4242,
+            bundle_id: None,
+        };
+        *self.frontmost_app.lock().unwrap() = Some(identity.clone());
+        Ok(identity)
+    }
+
+    fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
+        self.actions
+            .lock()
+            .unwrap()
+            .push(RecordedAction::FocusPid(pid));
+        let name = self
+            .windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.pid == pid)
+            .map(|w| w.app_name.clone())
+            .unwrap_or_else(|| format!("App#{pid}"));
+        let identity = AppIdentity {
+            name,
+            pid,
+            bundle_id: None,
         };
         *self.frontmost_app.lock().unwrap() = Some(identity.clone());
         Ok(identity)

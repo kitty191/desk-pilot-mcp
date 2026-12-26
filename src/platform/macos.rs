@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::coords::{DisplayInfo, Point, Rect};
+use crate::coords::{DisplayInfo, Point, Rect, split_scroll_deltas};
 use crate::platform::{
     AppIdentity, CapturedImage, MouseButton, PermissionStatus, PlatformBackend, PlatformError,
     ScreenshotTarget, WindowInfo,
@@ -17,7 +17,8 @@ use crate::safety::{ModifierKey, NormalizedHotkey};
 use crate::ui_tree::{RawUiNode, UiTreeSnapshot, prune_ui_tree};
 
 // ---------------------------------------------------------------------------
-// Minimal, RAII-managed macOS CoreFoundation / CoreGraphics / Accessibility FFI
+// Minimal, RAII-managed macOS CoreFoundation / CoreGraphics / Accessibility /
+// Objective-C (AppKit NSWorkspace & NSRunningApplication) FFI
 // ---------------------------------------------------------------------------
 
 type CFIndex = isize;
@@ -34,6 +35,8 @@ type CGDirectDisplayID = u32;
 type CGDisplayModeRef = *const c_void;
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *const c_void;
+type ObjcId = *mut c_void;
+type ObjcSel = *mut c_void;
 
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_SINT32_TYPE: CFIndex = 3;
@@ -69,6 +72,11 @@ const K_AX_ERROR_SUCCESS: i32 = 0;
 const K_AX_VALUE_TYPE_CG_POINT: i32 = 1;
 const K_AX_VALUE_TYPE_CG_SIZE: i32 = 2;
 
+/// `NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps`
+const NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS: usize = (1 << 0) | (1 << 1);
+const NS_ACTIVATION_POLICY_REGULAR: isize = 0;
+const NS_ACTIVATION_POLICY_ACCESSORY: isize = 1;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct CGPoint {
@@ -92,6 +100,9 @@ struct CGRect {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFBooleanTrue: CFBooleanRef;
+    static kCFBooleanFalse: CFBooleanRef;
+
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
@@ -181,9 +192,44 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
+}
+
+#[link(name = "objc")]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> ObjcId;
+    fn sel_registerName(name: *const c_char) -> ObjcSel;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+}
+
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {}
+
+/// RAII Objective-C autorelease pool guard so worker threads never leak temporary NSObjects.
+struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    fn push() -> Self {
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { objc_autoreleasePoolPop(self.0) };
+        }
+    }
 }
 
 /// RAII wrapper for owned `CFTypeRef` pointers (`Create` / `Copy` rule).
@@ -237,6 +283,249 @@ impl Drop for TempFileGuard {
 }
 
 static SHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Objective-C / AppKit NSWorkspace & NSRunningApplication helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RunningAppInfo {
+    pid: u32,
+    localized_name: String,
+    bundle_name: Option<String>,
+    bundle_id: Option<String>,
+    is_hidden: bool,
+    activation_policy: isize,
+}
+
+impl RunningAppInfo {
+    fn to_identity(&self) -> AppIdentity {
+        AppIdentity {
+            name: self.localized_name.clone(),
+            pid: self.pid,
+            bundle_id: self.bundle_id.clone(),
+        }
+    }
+
+    fn matches_exact(&self, q_lower: &str) -> bool {
+        self.localized_name.to_lowercase() == q_lower
+            || self
+                .bundle_name
+                .as_deref()
+                .is_some_and(|b| b.to_lowercase() == q_lower)
+            || self
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| b.to_lowercase() == q_lower)
+    }
+
+    fn matches_contains(&self, q_lower: &str) -> bool {
+        self.localized_name.to_lowercase().contains(q_lower)
+            || self
+                .bundle_name
+                .as_deref()
+                .is_some_and(|b| b.to_lowercase().contains(q_lower))
+            || self
+                .bundle_id
+                .as_deref()
+                .is_some_and(|b| b.to_lowercase().contains(q_lower))
+    }
+}
+
+unsafe fn objc_class(name: &CStr) -> ObjcId {
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+
+unsafe fn objc_sel(name: &CStr) -> ObjcSel {
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+unsafe fn msg_send_0_id(obj: ObjcId, sel: ObjcSel) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_i32(obj: ObjcId, sel: ObjcSel) -> i32 {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> i32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_isize(obj: ObjcId, sel: ObjcSel) -> isize {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> isize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_usize(obj: ObjcId, sel: ObjcSel) -> usize {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_i8(obj: ObjcId, sel: ObjcSel) -> i8 {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_0_cstr(obj: ObjcId, sel: ObjcSel) -> *const c_char {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel) -> *const c_char =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel) }
+}
+
+unsafe fn msg_send_1_i32_id(obj: ObjcId, sel: ObjcSel, arg: i32) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, i32) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel, arg) }
+}
+
+unsafe fn msg_send_1_usize_id(obj: ObjcId, sel: ObjcSel, arg: usize) -> ObjcId {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> ObjcId =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel, arg) }
+}
+
+unsafe fn msg_send_1_usize_i8(obj: ObjcId, sel: ObjcSel, arg: usize) -> i8 {
+    let f: unsafe extern "C" fn(ObjcId, ObjcSel, usize) -> i8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    unsafe { f(obj, sel, arg) }
+}
+
+unsafe fn ns_string_to_rust(ns_str: ObjcId) -> Option<String> {
+    if ns_str.is_null() {
+        return None;
+    }
+    let sel_utf8 = unsafe { objc_sel(c"UTF8String") };
+    let cptr = unsafe { msg_send_0_cstr(ns_str, sel_utf8) };
+    if cptr.is_null() {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(cptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+unsafe fn running_app_from_ns(ns_app: ObjcId) -> Option<RunningAppInfo> {
+    if ns_app.is_null() {
+        return None;
+    }
+    let pid_i32 = unsafe { msg_send_0_i32(ns_app, objc_sel(c"processIdentifier")) };
+    if pid_i32 <= 0 {
+        return None;
+    }
+    let localized_name =
+        unsafe { ns_string_to_rust(msg_send_0_id(ns_app, objc_sel(c"localizedName"))) }
+            .unwrap_or_default();
+    let bundle_id =
+        unsafe { ns_string_to_rust(msg_send_0_id(ns_app, objc_sel(c"bundleIdentifier"))) };
+    let bundle_url = unsafe { msg_send_0_id(ns_app, objc_sel(c"bundleURL")) };
+    let bundle_name = if !bundle_url.is_null() {
+        unsafe { ns_string_to_rust(msg_send_0_id(bundle_url, objc_sel(c"lastPathComponent"))) }
+            .map(|s| s.strip_suffix(".app").unwrap_or(&s).to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let display_name = if !localized_name.trim().is_empty() {
+        localized_name
+    } else if let Some(ref b) = bundle_name {
+        b.clone()
+    } else {
+        return None;
+    };
+
+    let is_hidden = unsafe { msg_send_0_i8(ns_app, objc_sel(c"isHidden")) } != 0;
+    let activation_policy = unsafe { msg_send_0_isize(ns_app, objc_sel(c"activationPolicy")) };
+
+    Some(RunningAppInfo {
+        pid: pid_i32 as u32,
+        localized_name: display_name,
+        bundle_name,
+        bundle_id,
+        is_hidden,
+        activation_policy,
+    })
+}
+
+fn ns_workspace_frontmost_app() -> Option<RunningAppInfo> {
+    let _pool = AutoreleasePool::push();
+    let cls = unsafe { objc_class(c"NSWorkspace") };
+    if cls.is_null() {
+        return None;
+    }
+    let ws = unsafe { msg_send_0_id(cls, objc_sel(c"sharedWorkspace")) };
+    if ws.is_null() {
+        return None;
+    }
+    let front = unsafe { msg_send_0_id(ws, objc_sel(c"frontmostApplication")) };
+    unsafe { running_app_from_ns(front) }
+}
+
+fn ns_workspace_running_apps() -> Vec<RunningAppInfo> {
+    let _pool = AutoreleasePool::push();
+    let cls = unsafe { objc_class(c"NSWorkspace") };
+    if cls.is_null() {
+        return Vec::new();
+    }
+    let ws = unsafe { msg_send_0_id(cls, objc_sel(c"sharedWorkspace")) };
+    if ws.is_null() {
+        return Vec::new();
+    }
+    let arr = unsafe { msg_send_0_id(ws, objc_sel(c"runningApplications")) };
+    if arr.is_null() {
+        return Vec::new();
+    }
+    let count = unsafe { msg_send_0_usize(arr, objc_sel(c"count")) };
+    let sel_obj_at = unsafe { objc_sel(c"objectAtIndex:") };
+    let mut apps = Vec::with_capacity(count);
+    for idx in 0..count {
+        let item = unsafe { msg_send_1_usize_id(arr, sel_obj_at, idx) };
+        if let Some(info) = unsafe { running_app_from_ns(item) } {
+            apps.push(info);
+        }
+    }
+    apps
+}
+
+fn ns_activate_running_pid(pid: u32) -> Option<RunningAppInfo> {
+    let _pool = AutoreleasePool::push();
+    let cls = unsafe { objc_class(c"NSRunningApplication") };
+    if cls.is_null() {
+        return None;
+    }
+    let app = unsafe {
+        msg_send_1_i32_id(
+            cls,
+            objc_sel(c"runningApplicationWithProcessIdentifier:"),
+            pid as i32,
+        )
+    };
+    if app.is_null() {
+        return None;
+    }
+    let info = unsafe { running_app_from_ns(app) }?;
+    if info.is_hidden {
+        let _ = unsafe { msg_send_0_i8(app, objc_sel(c"unhide")) };
+    }
+    let _ = unsafe {
+        msg_send_1_usize_i8(
+            app,
+            objc_sel(c"activateWithOptions:"),
+            NS_APP_ACTIVATE_ALL_AND_IGNORING_OTHERS,
+        )
+    };
+    Some(info)
+}
+
+// ---------------------------------------------------------------------------
+// CoreFoundation & Accessibility helpers
+// ---------------------------------------------------------------------------
 
 fn cf_string(s: &str) -> Option<CfOwned> {
     let ptr = unsafe {
@@ -333,6 +622,18 @@ unsafe fn ax_copy_attr(element: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     }
 }
 
+unsafe fn ax_set_attr(element: AXUIElementRef, attr: &str, value: CFTypeRef) {
+    if let Some(cf_attr) = cf_string(attr) {
+        let _ = unsafe { AXUIElementSetAttributeValue(element, cf_attr.as_ptr(), value) };
+    }
+}
+
+unsafe fn ax_perform_action(element: AXUIElementRef, action: &str) {
+    if let Some(cf_action) = cf_string(action) {
+        let _ = unsafe { AXUIElementPerformAction(element, cf_action.as_ptr()) };
+    }
+}
+
 unsafe fn ax_get_string(element: AXUIElementRef, attr: &str) -> Option<String> {
     let owned = unsafe { ax_copy_attr(element, attr) }?;
     let ptr = owned.as_ptr();
@@ -388,6 +689,45 @@ unsafe fn ax_get_bounds(element: AXUIElementRef) -> Rect {
         Rect::new(pos.x, pos.y, size.width, size.height)
     } else {
         Rect::new(0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Raises and unminimizes an application's main window via Accessibility so Stage Manager
+/// brings it onto the active desktop stage cleanly.
+fn ax_raise_app_windows(pid: u32) {
+    if !unsafe { AXIsProcessTrusted() } {
+        return;
+    }
+    let Some(ax_app) = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) }) else {
+        return;
+    };
+    unsafe {
+        AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.0);
+        ax_set_attr(ax_app.as_ptr(), "AXFrontmost", kCFBooleanTrue);
+    }
+
+    let target_win = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+        .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
+        .or_else(|| {
+            let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
+            if unsafe {
+                CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
+            } {
+                let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
+                if !first.is_null() {
+                    return CfOwned::new(unsafe { CFRetain(first) });
+                }
+            }
+            None
+        });
+
+    if let Some(win) = target_win {
+        unsafe {
+            if ax_get_bool(win.as_ptr(), "AXMinimized") == Some(true) {
+                ax_set_attr(win.as_ptr(), "AXMinimized", kCFBooleanFalse);
+            }
+            ax_perform_action(win.as_ptr(), "AXRaise");
+        }
     }
 }
 
@@ -456,8 +796,19 @@ unsafe fn walk_ax_element(
     })
 }
 
-/// Native macOS backend powered by CoreGraphics, ApplicationServices (AXUIElement),
-/// `arboard` + `pbcopy`/`pbpaste` fallback, and built-in `/usr/sbin/screencapture`.
+fn is_internal_compositor_owner(owner: &str) -> bool {
+    matches!(owner, "WindowManager" | "Window Server")
+}
+
+/// Heuristic for detecting a macOS Stage Manager left-edge thumbnail strip window
+/// (tiny shrunk window pinned near x <= 24 with small dimensions).
+fn looks_like_stage_manager_thumbnail(bounds: Rect) -> bool {
+    bounds.x <= 24.0 && bounds.width <= 165.0 && bounds.height <= 185.0
+}
+
+/// Native macOS backend powered by CoreGraphics, ApplicationServices (`AXUIElement`),
+/// AppKit (`NSWorkspace` / `NSRunningApplication`), `arboard` + `pbcopy`/`pbpaste` fallback,
+/// and macOS built-in `/usr/sbin/screencapture`.
 #[derive(Debug, Default)]
 pub struct MacOsBackend;
 
@@ -518,7 +869,7 @@ impl MacOsBackend {
             else {
                 continue;
             };
-            if app_name.trim().is_empty() {
+            if app_name.trim().is_empty() || is_internal_compositor_owner(&app_name) {
                 continue;
             }
 
@@ -575,17 +926,51 @@ impl MacOsBackend {
         Ok(windows)
     }
 
+    /// Finds a running macOS application matching localized name (e.g. `"计算器"`),
+    /// canonical English `.app` bundle name (e.g. `"Calculator"`), or bundle ID
+    /// (e.g. `"com.apple.calculator"`).
     fn find_running_app(&self, query: &str) -> Result<Option<AppIdentity>, PlatformError> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(None);
         }
+
+        let running = ns_workspace_running_apps();
+        // Priority 1: Exact match among regular GUI apps.
+        if let Some(app) = running
+            .iter()
+            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_exact(&q))
+        {
+            return Ok(Some(app.to_identity()));
+        }
+        // Priority 2: Exact match among accessory apps.
+        if let Some(app) = running
+            .iter()
+            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_exact(&q))
+        {
+            return Ok(Some(app.to_identity()));
+        }
+        // Priority 3: Substring match among regular GUI apps.
+        if let Some(app) = running
+            .iter()
+            .find(|a| a.activation_policy == NS_ACTIVATION_POLICY_REGULAR && a.matches_contains(&q))
+        {
+            return Ok(Some(app.to_identity()));
+        }
+        // Priority 4: Substring match among accessory apps.
+        if let Some(app) = running.iter().find(|a| {
+            a.activation_policy == NS_ACTIVATION_POLICY_ACCESSORY && a.matches_contains(&q)
+        }) {
+            return Ok(Some(app.to_identity()));
+        }
+
+        // Fallback: search CGWindowList owner names for non-bundle GUI processes.
         let all_windows = self.query_windows(false)?;
-        // Prefer exact case-insensitive match before substring match.
         if let Some(w) = all_windows.iter().find(|w| w.app_name.to_lowercase() == q) {
             return Ok(Some(AppIdentity {
                 name: w.app_name.clone(),
                 pid: w.pid,
+                bundle_id: None,
             }));
         }
         if let Some(w) = all_windows
@@ -595,9 +980,69 @@ impl MacOsBackend {
             return Ok(Some(AppIdentity {
                 name: w.app_name.clone(),
                 pid: w.pid,
+                bundle_id: None,
             }));
         }
+
         Ok(None)
+    }
+
+    fn activate_and_verify_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
+        let info = ns_activate_running_pid(pid).ok_or_else(|| {
+            PlatformError::NotFound(format!("No running macOS application found with pid {pid}"))
+        })?;
+        ax_raise_app_windows(pid);
+
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut retried = false;
+
+        loop {
+            if let Ok(Some(front)) = self.get_frontmost_app()
+                && front.pid == pid
+            {
+                // If macOS Stage Manager is actively expanding this app's window from the left
+                // thumbnail strip, wait briefly (up to 280ms) for the window bounds to settle.
+                let settle_deadline = Instant::now() + Duration::from_millis(280);
+                while Instant::now() < settle_deadline {
+                    let shrunk = self
+                        .query_windows(true)
+                        .ok()
+                        .and_then(|wins| {
+                            wins.into_iter().filter(|w| w.pid == pid).max_by(|a, b| {
+                                (a.bounds.width * a.bounds.height)
+                                    .total_cmp(&(b.bounds.width * b.bounds.height))
+                            })
+                        })
+                        .is_some_and(|w| looks_like_stage_manager_thumbnail(w.bounds));
+                    if !shrunk {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(35));
+                }
+                return Ok(front);
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let actual = self
+                    .get_frontmost_app()
+                    .ok()
+                    .flatten()
+                    .map(|a| format!("'{}' (pid {})", a.name, a.pid))
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(PlatformError::OsError(format!(
+                    "Requested activation of '{}' (pid {pid}), but frontmost application remained {actual}.",
+                    info.localized_name
+                )));
+            }
+
+            if !retried && deadline.saturating_duration_since(now) < Duration::from_millis(600) {
+                retried = true;
+                let _ = ns_activate_running_pid(pid);
+                ax_raise_app_windows(pid);
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
     }
 
     fn event_source(&self) -> Option<CfOwned> {
@@ -611,6 +1056,7 @@ impl MacOsBackend {
         point: Point,
         button: u32,
         click_state: Option<i64>,
+        clear_flags: bool,
     ) -> Result<(), PlatformError> {
         let src = self.event_source();
         let src_ptr = src.as_ref().map_or(std::ptr::null(), CfOwned::as_ptr);
@@ -623,6 +1069,9 @@ impl MacOsBackend {
         })
         .ok_or_else(|| PlatformError::OsError("CGEventCreateMouseEvent failed".to_string()))?;
 
+        if clear_flags {
+            unsafe { CGEventSetFlags(ev.as_ptr(), 0) };
+        }
         if let Some(state) = click_state {
             unsafe {
                 CGEventSetIntegerValueField(ev.as_ptr(), K_CG_MOUSE_EVENT_CLICK_STATE, state)
@@ -677,6 +1126,8 @@ impl MacOsBackend {
             })?;
 
         unsafe {
+            CGEventSetFlags(down.as_ptr(), 0);
+            CGEventSetFlags(up.as_ptr(), 0);
             CGEventKeyboardSetUnicodeString(down.as_ptr(), encoded.len(), encoded.as_ptr());
             CGEventKeyboardSetUnicodeString(up.as_ptr(), encoded.len(), encoded.as_ptr());
             CGEventPost(K_CG_HID_EVENT_TAP, down.as_ptr());
@@ -768,7 +1219,13 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn get_frontmost_app(&self) -> Result<Option<AppIdentity>, PlatformError> {
-        // Fast path: Accessibility focused application when trusted.
+        // Primary path: AppKit NSWorkspace.sharedWorkspace.frontmostApplication
+        // (permission-free, sub-millisecond, includes canonical bundle_id).
+        if let Some(info) = ns_workspace_frontmost_app() {
+            return Ok(Some(info.to_identity()));
+        }
+
+        // Secondary path: Accessibility focused application when trusted.
         if unsafe { AXIsProcessTrusted() }
             && let Some(sys) = CfOwned::new(unsafe { AXUIElementCreateSystemWide() })
             && let Some(focused) = unsafe { ax_copy_attr(sys.as_ptr(), "AXFocusedApplication") }
@@ -783,11 +1240,12 @@ impl PlatformBackend for MacOsBackend {
                 return Ok(Some(AppIdentity {
                     name,
                     pid: pid as u32,
+                    bundle_id: None,
                 }));
             }
         }
 
-        // Permission-free fallback: top layer-0 onscreen window in front-to-back z-order.
+        // Final fallback: top layer-0 onscreen window in front-to-back z-order.
         let options =
             K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY | K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS;
         let Some(arr) =
@@ -811,18 +1269,26 @@ impl PlatformBackend for MacOsBackend {
             else {
                 continue;
             };
-            if owner.trim().is_empty() || owner == "Window Server" {
+            if owner.trim().is_empty() || is_internal_compositor_owner(&owner) {
                 continue;
             }
             let pid = unsafe { cf_number_to_i64(cf_dict_get(dict, "kCGWindowOwnerPID")) }
                 .unwrap_or(0) as u32;
-            return Ok(Some(AppIdentity { name: owner, pid }));
+            return Ok(Some(AppIdentity {
+                name: owner,
+                pid,
+                bundle_id: None,
+            }));
         }
         Ok(None)
     }
 
     fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
         self.query_windows(true)
+    }
+
+    fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
+        self.activate_and_verify_pid(pid)
     }
 
     fn focus_app(
@@ -837,68 +1303,52 @@ impl PlatformBackend for MacOsBackend {
             ));
         }
 
-        let running = self.find_running_app(trimmed)?;
-        let target_name = running.as_ref().map(|r| r.name.as_str()).unwrap_or(trimmed);
+        // Fast native path: activate directly by PID via NSRunningApplication + AXRaise
+        // (supports localized names like "计算器", English bundle names like "Calculator",
+        // and bundle IDs like "com.apple.calculator" with zero AppleScript dependency).
+        if let Some(running) = self.find_running_app(trimmed)? {
+            return self.activate_and_verify_pid(running.pid);
+        }
 
-        if running.is_none() && !launch_if_closed {
+        if !launch_if_closed {
             return Err(PlatformError::NotFound(format!(
-                "Application '{trimmed}' is not currently running with an open window. Set `launch_if_closed: true` to launch it."
+                "Application '{trimmed}' is not currently running. Set `launch_if_closed: true` to launch it."
             )));
         }
 
-        if running.is_some() {
-            // Pass app name via argv to eliminate any AppleScript string injection.
-            let output = Command::new("/usr/bin/osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "tell application (item 1 of argv) to activate",
-                    "-e",
-                    "end run",
-                    "--",
-                    target_name,
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|e| PlatformError::OsError(format!("Failed to run osascript: {e}")))?;
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(PlatformError::OsError(format!(
-                    "Failed to activate '{target_name}': {stderr}"
-                )));
-            }
+        let is_bundle_id = trimmed.contains('.') && !trimmed.contains(' ');
+        let mut cmd = Command::new("/usr/bin/open");
+        if is_bundle_id {
+            cmd.args(["-b", trimmed]);
         } else {
-            let output = Command::new("/usr/bin/open")
-                .args(["-a", trimmed])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|e| PlatformError::OsError(format!("Failed to run `open -a`: {e}")))?;
+            cmd.args(["-a", trimmed]);
+        }
+        let output = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| PlatformError::OsError(format!("Failed to run `/usr/bin/open`: {e}")))?;
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                return Err(PlatformError::NotFound(format!(
-                    "Failed to launch application '{trimmed}': {stderr}"
-                )));
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(PlatformError::NotFound(format!(
+                "Failed to launch application '{trimmed}': {stderr}"
+            )));
+        }
+
+        // Poll until the newly launched app registers in NSWorkspace, then activate & verify focus.
+        let launch_deadline = Instant::now() + Duration::from_millis(2500);
+        while Instant::now() < launch_deadline {
+            if let Some(launched) = self.find_running_app(trimmed)? {
+                return self.activate_and_verify_pid(launched.pid);
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(50));
         }
 
-        if let Some(found) = self.find_running_app(target_name)? {
-            return Ok(found);
-        }
-        if let Some(front) = self.get_frontmost_app()? {
-            return Ok(front);
-        }
-        Ok(AppIdentity {
-            name: target_name.to_string(),
-            pid: running.map(|r| r.pid).unwrap_or(0),
-        })
+        Err(PlatformError::OsError(format!(
+            "Launched '{trimmed}', but the application did not register in NSWorkspace within 2.5s."
+        )))
     }
 
     fn read_ui_tree(
@@ -928,9 +1378,10 @@ impl PlatformBackend for MacOsBackend {
             })?;
         unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
 
-        // Prefer focused window, then first window in AXWindows, then the application element itself.
-        let root_window =
-            unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }.or_else(|| {
+        // Prefer focused window, then main window, then first AXWindows item, then app element.
+        let root_window = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+            .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
+            .or_else(|| {
                 let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
                 if unsafe {
                     CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID()
@@ -1020,21 +1471,52 @@ impl PlatformBackend for MacOsBackend {
                 (Point::new(rect.x, rect.y), rect.width, rect.height, scale)
             }
             ScreenshotTarget::AppWindow { app_name } => {
+                // Resolve via NSWorkspace first so English names like "Calculator" or "TextEdit"
+                // match localized macOS windows ("计算器" / "文本编辑") by PID.
+                let resolved_pid = self.find_running_app(&app_name)?.map(|a| a.pid);
                 let q = app_name.trim().to_lowercase();
                 let windows = self.list_windows()?;
-                let win = windows
-                    .iter()
-                    .find(|w| w.app_name.to_lowercase() == q)
-                    .or_else(|| {
-                        windows
-                            .iter()
-                            .find(|w| w.app_name.to_lowercase().contains(&q))
+
+                let mut candidates: Vec<&WindowInfo> = if let Some(pid) = resolved_pid {
+                    windows.iter().filter(|w| w.pid == pid).collect()
+                } else {
+                    Vec::new()
+                };
+                if candidates.is_empty() {
+                    candidates = windows
+                        .iter()
+                        .filter(|w| w.app_name.to_lowercase() == q)
+                        .collect();
+                }
+                if candidates.is_empty() {
+                    candidates = windows
+                        .iter()
+                        .filter(|w| w.app_name.to_lowercase().contains(&q))
+                        .collect();
+                }
+
+                // Prefer frontmost, non-Stage-Manager-thumbnail, largest-area window.
+                let win = candidates
+                    .into_iter()
+                    .max_by(|a, b| {
+                        let a_key = (
+                            a.is_frontmost,
+                            !looks_like_stage_manager_thumbnail(a.bounds),
+                            (a.bounds.width * a.bounds.height) as i64,
+                        );
+                        let b_key = (
+                            b.is_frontmost,
+                            !looks_like_stage_manager_thumbnail(b.bounds),
+                            (b.bounds.width * b.bounds.height) as i64,
+                        );
+                        a_key.cmp(&b_key)
                     })
                     .ok_or_else(|| {
                         PlatformError::NotFound(format!(
                             "No visible onscreen window found for application '{app_name}'"
                         ))
                     })?;
+
                 let center = win.bounds.center();
                 let scale = displays
                     .iter()
@@ -1093,6 +1575,7 @@ impl PlatformBackend for MacOsBackend {
             Point::new(x, y),
             K_CG_MOUSE_BUTTON_LEFT,
             None,
+            false,
         )
     }
 
@@ -1119,14 +1602,20 @@ impl PlatformBackend for MacOsBackend {
         };
 
         // Move pointer into place first so hover-sensitive UI responds accurately.
-        self.post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        self.post_mouse_event(
+            K_CG_EVENT_MOUSE_MOVED,
+            pt,
+            K_CG_MOUSE_BUTTON_LEFT,
+            None,
+            true,
+        )?;
         thread::sleep(Duration::from_millis(8));
 
         let count = clicks.clamp(1, 3);
         for click_index in 1..=count {
-            self.post_mouse_event(down_type, pt, cg_btn, Some(i64::from(click_index)))?;
+            self.post_mouse_event(down_type, pt, cg_btn, Some(i64::from(click_index)), true)?;
             thread::sleep(Duration::from_millis(10));
-            self.post_mouse_event(up_type, pt, cg_btn, Some(i64::from(click_index)))?;
+            self.post_mouse_event(up_type, pt, cg_btn, Some(i64::from(click_index)), true)?;
             if click_index < count {
                 thread::sleep(Duration::from_millis(35));
             }
@@ -1136,17 +1625,25 @@ impl PlatformBackend for MacOsBackend {
 
     fn mouse_drag(&self, start: Point, end: Point) -> Result<(), PlatformError> {
         self.require_accessibility()?;
-        self.post_mouse_event(K_CG_EVENT_MOUSE_MOVED, start, K_CG_MOUSE_BUTTON_LEFT, None)?;
+        self.post_mouse_event(
+            K_CG_EVENT_MOUSE_MOVED,
+            start,
+            K_CG_MOUSE_BUTTON_LEFT,
+            None,
+            true,
+        )?;
         thread::sleep(Duration::from_millis(10));
         self.post_mouse_event(
             K_CG_EVENT_LEFT_MOUSE_DOWN,
             start,
             K_CG_MOUSE_BUTTON_LEFT,
             Some(1),
+            true,
         )?;
         thread::sleep(Duration::from_millis(15));
 
-        let steps = 12usize;
+        let distance = (end.x - start.x).hypot(end.y - start.y);
+        let steps = ((distance / 24.0).round() as usize).clamp(8, 28);
         for step in 1..=steps {
             let t = step as f64 / steps as f64;
             let pt = Point::new(
@@ -1158,6 +1655,7 @@ impl PlatformBackend for MacOsBackend {
                 pt,
                 K_CG_MOUSE_BUTTON_LEFT,
                 None,
+                true,
             )?;
             thread::sleep(Duration::from_millis(8));
         }
@@ -1167,6 +1665,7 @@ impl PlatformBackend for MacOsBackend {
             end,
             K_CG_MOUSE_BUTTON_LEFT,
             Some(1),
+            true,
         )
     }
 
@@ -1177,25 +1676,36 @@ impl PlatformBackend for MacOsBackend {
             Point::new(x, y),
             K_CG_MOUSE_BUTTON_LEFT,
             None,
+            false,
         )?;
         thread::sleep(Duration::from_millis(10));
 
+        let steps = split_scroll_deltas(delta_x, delta_y);
+        if steps.is_empty() {
+            return Ok(());
+        }
+
         let src = self.event_source();
         let src_ptr = src.as_ref().map_or(std::ptr::null(), CfOwned::as_ptr);
-        let ev = CgEventOwned::new(unsafe {
-            CGEventCreateScrollWheelEvent2(
-                src_ptr,
-                K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                2,
-                delta_y,
-                delta_x,
-                0,
-            )
-        })
-        .ok_or_else(|| {
-            PlatformError::OsError("CGEventCreateScrollWheelEvent2 failed".to_string())
-        })?;
-        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr()) };
+        for (idx, (sx, sy)) in steps.iter().enumerate() {
+            let ev = CgEventOwned::new(unsafe {
+                CGEventCreateScrollWheelEvent2(
+                    src_ptr,
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    2,
+                    *sy,
+                    *sx,
+                    0,
+                )
+            })
+            .ok_or_else(|| {
+                PlatformError::OsError("CGEventCreateScrollWheelEvent2 failed".to_string())
+            })?;
+            unsafe { CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr()) };
+            if idx + 1 < steps.len() {
+                thread::sleep(Duration::from_millis(6));
+            }
+        }
         Ok(())
     }
 
