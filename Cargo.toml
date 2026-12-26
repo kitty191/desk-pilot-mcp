@@ -1,0 +1,31 @@
+[package]
+name = "desk-pilot-mcp"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, single-binary Rust Computer Use MCP server with native Accessibility tree, Retina-aware screenshots, lossless CJK input, and deterministic safety guardrails."
+license = "MIT"
+repository = "https://github.com/kitty191/desk-pilot-mcp"
+readme = "README.md"
+keywords = ["mcp", "computer-use", "macos", "accessibility", "automation"]
+categories = ["command-line-utilities", "os"]
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+rmcp = { version = "3.17.0", features = ["server", "transport-io", "macros", "base64"] }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "io-std", "time", "sync"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+arboard = { version = "3.7.0", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
