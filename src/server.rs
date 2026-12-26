@@ -21,7 +21,10 @@ use crate::coords::{
     validate_region_in_displays,
 };
 use crate::platform::{MouseButton, PlatformBackend, ScreenshotTarget};
-use crate::safety::{ActionRateLimiter, check_app_allowed, check_failsafe, normalize_hotkey};
+use crate::safety::{
+    ActionRateLimiter, check_active_app_allowed, check_failsafe, check_target_app_allowed,
+    normalize_hotkey,
+};
 use crate::ui_tree::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, UiRefCache};
 
 /// Parameters for `focus_app`.
@@ -186,6 +189,9 @@ pub struct TypeTextParams {
     /// Whether to press Enter after typing. Defaults to false.
     #[serde(default)]
     pub press_enter: bool,
+    /// Optional target application name to ensure is focused right before typing (prevents host focus theft).
+    #[serde(default)]
+    pub app_name: Option<String>,
 }
 
 /// Parameters for `press_hotkey`.
@@ -194,6 +200,9 @@ pub struct PressHotkeyParams {
     /// Key combination such as `["cmd", "c"]`, `["cmd", "shift", "4"]`, `["enter"]`, or `["escape"]`.
     /// Modifier aliases (`command`/`meta`/`super` -> `cmd`, `option` -> `alt`, `control` -> `ctrl`) are normalized automatically.
     pub keys: Vec<String>,
+    /// Optional target application name to ensure is focused right before pressing the hotkey.
+    #[serde(default)]
+    pub app_name: Option<String>,
 }
 
 /// Core `desk-pilot-mcp` server implementing `rmcp::ServerHandler`.
@@ -232,8 +241,8 @@ impl DeskPilotServer {
     }
 
     /// Runs deterministic safety guardrails before any mutating input action:
-    /// 1) Top-left corner physical failsafe check
-    /// 2) Frontmost application blocklist check
+    /// 1) Top-left corner physical failsafe check (fail-closed when enabled)
+    /// 2) Frontmost application blocklist check (name + bundle_id)
     /// 3) Cooldown and burst rate limiter
     async fn enforce_mutation_guardrails(&self) -> Result<(), String> {
         let backend = Arc::clone(&self.backend);
@@ -245,11 +254,15 @@ impl DeskPilotServer {
         .await
         .map_err(|e| format!("Internal task join error: {e}"))?;
 
-        if let Ok(cursor) = cursor_res {
+        if !self.config.disable_failsafe {
+            let cursor = cursor_res.map_err(|e| {
+                format!("Failsafe check failed because cursor position could not be read: {e}")
+            })?;
             check_failsafe(cursor, &self.config).map_err(|e| e.to_string())?;
         }
         if let Ok(Some(app)) = frontmost_res {
-            check_app_allowed(Some(&app.name), &self.config).map_err(|e| e.to_string())?;
+            check_active_app_allowed(Some(&app.name), app.bundle_id.as_deref(), &self.config)
+                .map_err(|e| e.to_string())?;
         }
 
         self.rate_limiter
@@ -257,6 +270,49 @@ impl DeskPilotServer {
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Ensures the requested target application is allowed and frontmost before keyboard input.
+    async fn ensure_optional_target_app(&self, app_name: Option<&str>) -> Result<bool, String> {
+        let Some(target) = app_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        check_target_app_allowed(Some(target), None, &self.config).map_err(|e| e.to_string())?;
+        if self.config.dry_run {
+            return Ok(false);
+        }
+
+        let backend = Arc::clone(&self.backend);
+        let target_owned = target.to_string();
+        let refocused = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            let already_front = backend
+                .get_frontmost_app()
+                .ok()
+                .flatten()
+                .is_some_and(|front| {
+                    let q = target_owned.to_lowercase();
+                    front.name.to_lowercase() == q
+                        || front
+                            .bundle_id
+                            .as_deref()
+                            .is_some_and(|b| b.to_lowercase() == q)
+                });
+            if already_front {
+                return Ok(false);
+            }
+            let activated = backend
+                .focus_app(&target_owned, false)
+                .map_err(|e| e.to_string())?;
+            let _ = activated;
+            Ok(true)
+        })
+        .await
+        .map_err(|e| format!("Internal task join error: {e}"))??;
+
+        if refocused {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(refocused)
     }
 
     async fn validate_logical_point(&self, point: Point) -> Result<(), String> {
@@ -365,7 +421,7 @@ impl DeskPilotServer {
         if trimmed.is_empty() {
             return Ok(Self::tool_err("app_name must not be empty"));
         }
-        if let Err(err) = check_app_allowed(Some(trimmed), &self.config) {
+        if let Err(err) = check_target_app_allowed(Some(trimmed), None, &self.config) {
             return Ok(Self::tool_err(err.to_string()));
         }
         if let Err(err) = self.enforce_mutation_guardrails().await {
@@ -461,14 +517,18 @@ impl DeskPilotServer {
             )));
         }
 
-        let element = {
+        let resolved = {
             let cache = self.ui_cache.read().await;
-            match cache.resolve(&params.ref_id) {
-                Ok(el) => el,
+            match cache.resolve_with_owner(&params.ref_id) {
+                Ok(r) => r,
                 Err(err) => return Ok(Self::tool_err(err.to_string())),
             }
         };
+        let element = resolved.element;
 
+        if let Err(err) = check_target_app_allowed(Some(&resolved.app_name), None, &self.config) {
+            return Ok(Self::tool_err(err.to_string()));
+        }
         if let Err(err) = self.validate_logical_point(element.center).await {
             return Ok(Self::tool_err(err));
         }
@@ -482,6 +542,8 @@ impl DeskPilotServer {
                 "dry_run": true,
                 "action": "click_ref",
                 "ref_id": element.ref_id,
+                "app_name": resolved.app_name,
+                "pid": resolved.pid,
                 "role": element.role,
                 "title": element.title,
                 "button": params.button,
@@ -489,6 +551,50 @@ impl DeskPilotServer {
                 "clicked_at": element.center,
                 "enabled": element.enabled,
             })));
+        }
+
+        // Guard against Stage Manager / MCP host focus theft: if the app that owns the
+        // cached UI snapshot is no longer frontmost, re-activate it by PID before clicking.
+        let mut refocused = false;
+        if resolved.pid > 0 {
+            let backend_focus = Arc::clone(&self.backend);
+            let owner_pid = resolved.pid;
+            let focus_check = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+                let current_pid = backend_focus
+                    .get_frontmost_app()
+                    .ok()
+                    .flatten()
+                    .map(|a| a.pid);
+                if current_pid == Some(owner_pid) {
+                    return Ok(false);
+                }
+                backend_focus
+                    .focus_pid(owner_pid)
+                    .map_err(|e| e.to_string())?;
+                Ok(true)
+            })
+            .await;
+
+            match focus_check {
+                Ok(Ok(did_refocus)) => {
+                    refocused = did_refocus;
+                    if refocused {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        if let Err(err) = self.enforce_mutation_guardrails().await {
+                            return Ok(Self::tool_err(err));
+                        }
+                    }
+                }
+                Ok(Err(err)) => {
+                    return Ok(Self::tool_err(format!(
+                        "Cached UI ref '{}' belongs to '{}' (pid {}), which is not frontmost and could not be reactivated: {err}. Call `focus_app` and `get_ui_tree` again.",
+                        element.ref_id, resolved.app_name, resolved.pid
+                    )));
+                }
+                Err(join_err) => {
+                    return Ok(Self::tool_err(format!("Task execution failed: {join_err}")));
+                }
+            }
         }
 
         let backend = Arc::clone(&self.backend);
@@ -502,6 +608,9 @@ impl DeskPilotServer {
             Ok(Ok(())) => Ok(Self::json_ok(&json!({
                 "clicked": true,
                 "ref_id": element.ref_id,
+                "app_name": resolved.app_name,
+                "pid": resolved.pid,
+                "refocused": refocused,
                 "role": element.role,
                 "title": element.title,
                 "button": params.button,
@@ -787,6 +896,13 @@ impl DeskPilotServer {
                 "text must not be empty unless press_enter is true",
             ));
         }
+        let refocused = match self
+            .ensure_optional_target_app(params.app_name.as_deref())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return Ok(Self::tool_err(err)),
+        };
         if let Err(err) = self.enforce_mutation_guardrails().await {
             return Ok(Self::tool_err(err));
         }
@@ -798,6 +914,7 @@ impl DeskPilotServer {
             return Ok(Self::json_ok(&json!({
                 "dry_run": true,
                 "action": "type_text",
+                "app_name": params.app_name,
                 "requested_mode": params.mode,
                 "effective_mode": effective_mode,
                 "char_count": params.text.chars().count(),
@@ -896,6 +1013,7 @@ impl DeskPilotServer {
             "char_count": params.text.chars().count(),
             "press_enter": params.press_enter,
             "clipboard_restored": clipboard_restored,
+            "refocused": refocused,
         })))
     }
 
@@ -919,6 +1037,13 @@ impl DeskPilotServer {
             Err(err) => return Ok(Self::tool_err(err.to_string())),
         };
 
+        let refocused = match self
+            .ensure_optional_target_app(params.app_name.as_deref())
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return Ok(Self::tool_err(err)),
+        };
         if let Err(err) = self.enforce_mutation_guardrails().await {
             return Ok(Self::tool_err(err));
         }
@@ -927,6 +1052,7 @@ impl DeskPilotServer {
             return Ok(Self::json_ok(&json!({
                 "dry_run": true,
                 "action": "press_hotkey",
+                "app_name": params.app_name,
                 "keys": normalized.canonical,
             })));
         }
@@ -939,6 +1065,7 @@ impl DeskPilotServer {
             Ok(Ok(())) => Ok(Self::json_ok(&json!({
                 "ok": true,
                 "keys": canonical,
+                "refocused": refocused,
             }))),
             Ok(Err(err)) => Ok(Self::tool_err(err.to_string())),
             Err(join_err) => Ok(Self::tool_err(format!("Task execution failed: {join_err}"))),
@@ -1016,6 +1143,7 @@ mod tests {
                 text: "你好，世界🚀".to_string(),
                 mode: TypeTextMode::Auto,
                 press_enter: true,
+                app_name: None,
             }))
             .await
             .unwrap();
@@ -1044,6 +1172,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "1Password".to_string(),
             pid: 999,
+            bundle_id: Some("com.1password.1password".to_string()),
         });
         let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
 
@@ -1064,6 +1193,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "Notes".to_string(),
             pid: 100,
+            bundle_id: Some("com.apple.Notes".to_string()),
         });
         *mock.cursor.lock().unwrap() = Point::new(0.0, 0.0);
 
@@ -1072,11 +1202,120 @@ mod tests {
                 text: "hello".to_string(),
                 mode: TypeTextMode::Auto,
                 press_enter: false,
+                app_name: None,
             }))
             .await
             .unwrap();
         assert_eq!(failsafe.is_error, Some(true));
         assert!(mock.recorded_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn click_ref_auto_refocuses_owner_pid_when_host_steals_focus() {
+        let mock = Arc::new(MockBackend::new());
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+
+        let tree_res = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: None,
+                max_depth: None,
+                max_nodes: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tree_res.is_error, Some(false));
+
+        // Simulate MCP host stealing focus between get_ui_tree and click_ref.
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "Antigravity".to_string(),
+            pid: 9999,
+            bundle_id: None,
+        });
+
+        let click_res = server
+            .click_ref(Parameters(ClickRefParams {
+                ref_id: "@e1".to_string(),
+                button: ClickButtonParam::Left,
+                clicks: Some(1),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(click_res.is_error, Some(false));
+        let actions = mock.recorded_actions();
+        assert_eq!(
+            actions,
+            vec![
+                RecordedAction::FocusPid(4242),
+                RecordedAction::MouseClick {
+                    x: 250.0,
+                    y: 320.0,
+                    button: MouseButton::Left,
+                    clicks: 1,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn type_text_honors_optional_target_app_name_and_blocks_localized_bundle_id() {
+        let mock = Arc::new(MockBackend::new());
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "Antigravity".to_string(),
+            pid: 9999,
+            bundle_id: None,
+        });
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+
+        let res = server
+            .type_text(Parameters(TypeTextParams {
+                text: "abc".to_string(),
+                mode: TypeTextMode::Direct,
+                press_enter: false,
+                app_name: Some("TextEdit".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(false));
+        assert_eq!(
+            mock.recorded_actions(),
+            vec![
+                RecordedAction::FocusApp {
+                    app_name: "TextEdit".to_string(),
+                    launch_if_closed: false,
+                },
+                RecordedAction::TypeTextDirect("abc".to_string()),
+            ]
+        );
+
+        // Localized non-English name with sensitive bundle ID must still be blocked.
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "キーチェーンアクセス".to_string(),
+            pid: 7777,
+            bundle_id: Some("com.apple.keychainaccess".to_string()),
+        });
+        let blocked = server
+            .press_hotkey(Parameters(PressHotkeyParams {
+                keys: vec!["cmd".to_string(), "v".to_string()],
+                app_name: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(blocked.is_error, Some(true));
+
+        // focus_app rejection must report 'target application'.
+        let focus_blocked = server
+            .focus_app(Parameters(FocusAppParams {
+                app_name: "Keychain Access".to_string(),
+                launch_if_closed: true,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(focus_blocked.is_error, Some(true));
+        if let ContentBlock::Text(t) = &focus_blocked.content[0] {
+            assert!(t.text.contains("target application"));
+        } else {
+            panic!("expected text error block");
+        }
     }
 
     #[tokio::test]

@@ -137,8 +137,8 @@ serve 选项：
 | `take_screenshot` | 只读 | `app_name?`、`region?`(`{x,y,w,h}`)、`max_width?`、`format?`(`jpeg`/`png`) | 截取主屏、指定区域或应用主窗口，返回 MCP 原生图片块 + 逻辑坐标元数据。 |
 | `mouse_action` | 操作 | `action`(`move`/`click`/`double_click`/`right_click`/`drag`)、`x`、`y`、`end_x?`、`end_y?` | 使用 1x 逻辑屏幕坐标执行移动、单击、双击、右键、拖拽，执行前自动做越界与安全检查。 |
 | `scroll` | 操作 | `x`、`y`、`delta_x`、`delta_y` | 先移动光标至逻辑坐标 `(x, y)`，再按像素增量平滑滚动。 |
-| `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?` | 支持中英文/Emoji/多行文本输入；`auto` 模式下中文与多行自动走无损剪贴板粘贴并还原原剪贴板内容。 |
-| `press_hotkey` | 操作 | `keys: string[]` | 触发组合键（如 `["cmd", "shift", "4"]`），自动规范化修饰键别名（`command`/`meta`/`super` → `cmd`、`option` → `alt`、`control` → `ctrl`）并拦截非法按键。 |
+| `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?`、`app_name?` | 支持中英文/Emoji/多行文本输入（可选先锁定目标应用前台，防宿主抢焦点）；`auto` 模式下中文与多行自动走无损剪贴板粘贴并还原原剪贴板内容。 |
+| `press_hotkey` | 操作 | `keys: string[]`、`app_name?` | 触发组合键（如 `["cmd", "shift", "4"]`），可选先锁定目标应用前台；自动规范化修饰键别名（`command`/`meta`/`super` → `cmd`、`option` → `alt`、`control` → `ctrl`）并拦截非法按键。 |
 
 ---
 

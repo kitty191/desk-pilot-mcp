@@ -137,8 +137,8 @@ Serve Options:
 | `take_screenshot` | Read-only | `app_name?`, `region?` (`{x,y,w,h}`), `max_width?`, `format?` (`jpeg`/`png`) | Captures primary screen, region, or app window; returns MCP `image` block + logical coordinate metadata. |
 | `mouse_action` | Action | `action` (`move`/`click`/`double_click`/`right_click`/`drag`), `x`, `y`, `end_x?`, `end_y?` | Executes mouse operations in OS 1x logical screen points with display bounds checking. |
 | `scroll` | Action | `x`, `y`, `delta_x`, `delta_y` | Moves cursor to logical `(x, y)` and smoothly scrolls by pixel deltas. |
-| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?` | Inputs UTF-8 text; `auto` uses lossless clipboard paste + restore for CJK, Emoji, and multiline strings. |
-| `press_hotkey` | Action | `keys: string[]` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`). Rejects invalid keys. |
+| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?`, `app_name?` | Inputs UTF-8 text (optionally ensuring `app_name` is frontmost first); `auto` uses lossless clipboard paste + restore for CJK, Emoji, and multiline strings. |
+| `press_hotkey` | Action | `keys: string[]`, `app_name?` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`), optionally ensuring `app_name` is frontmost first. Rejects invalid keys. |
 
 ---
 
