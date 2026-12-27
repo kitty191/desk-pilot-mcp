@@ -559,3 +559,104 @@ fn stdio_demo_contract_errors_are_actionable_and_recoverable() {
     assert_eq!(info["frontmost_app"]["name"], "DemoApp");
     proc.shutdown_and_verify_clean_stdout();
 }
+
+#[test]
+fn stdio_demo_stale_ref_and_snapshot_mismatch_recover_on_same_connection() {
+    let mut proc = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut proc);
+    verify_tools(&mut proc);
+
+    // Minimal protocol flow (T11): extract S1/R1 and S2/R2 dynamically from JSON text blocks.
+    let tree1 = proc.call_json(4, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let s1 = tree1["snapshot_id"]
+        .as_str()
+        .expect("snapshot_id must be present")
+        .to_string();
+    let r1 = tree1["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 1")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tree2 = proc.call_json(5, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let s2 = tree2["snapshot_id"].as_str().unwrap().to_string();
+    let r2 = tree2["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 2")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(s1, s2);
+    assert_ne!(r1, r2);
+
+    // 1. Stale R1 without snapshot_id -> ref_not_found (reports updated non-@e1 range)
+    proc.call_error_code(6, "click_ref", json!({"ref_id": r1}), "ref_not_found");
+
+    // 2. New R2 paired with old S1 -> snapshot_mismatch
+    proc.call_error_code(
+        7,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": s1}),
+        "snapshot_mismatch",
+    );
+
+    // 3. Malformed snapshot_id -> invalid_arguments
+    proc.call_error_code(
+        8,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": "@e1"}),
+        "invalid_arguments",
+    );
+
+    // 4. Matching R2 + S2 -> succeeds on the same connection
+    let click2 = proc.call_json(9, "click_ref", json!({"ref_id": r2, "snapshot_id": s2}));
+    assert_eq!(click2["dry_run"], true);
+    assert_eq!(click2["snapshot_id"], s2);
+    assert_eq!(click2["ref_id"], r2);
+    assert_eq!(click2["clicked_at"], json!({"x": 250.0, "y": 320.0}));
+
+    // 5. Re-read tree and click R3 omitting optional snapshot_id (legacy / text-only recovery)
+    let tree3 = proc.call_json(10, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let r3 = tree3["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 3")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(r2, r3);
+    let click3 = proc.call_json(11, "click_ref", json!({"ref_id": r3}));
+    assert_eq!(click3["dry_run"], true);
+    assert_eq!(click3["ref_id"], r3);
+    assert_eq!(click3["clicked_at"], json!({"x": 250.0, "y": 320.0}));
+
+    proc.shutdown_and_verify_clean_stdout();
+
+    // 6. Restarted process must not inherit cache and must reject old explicit snapshot_id S2.
+    let mut restarted = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut restarted);
+    restarted.call_error_code(
+        4,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": s2}),
+        "no_snapshot",
+    );
+    let fresh_tree = restarted.call_json(5, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let fresh_ref = fresh_tree["elements"][0]["ref_id"].as_str().unwrap();
+    restarted.call_error_code(
+        6,
+        "click_ref",
+        json!({"ref_id": fresh_ref, "snapshot_id": s2}),
+        "snapshot_mismatch",
+    );
+    restarted.shutdown_and_verify_clean_stdout();
+}
