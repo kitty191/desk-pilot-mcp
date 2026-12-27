@@ -37,5 +37,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Check release helper scripts
+        run: |
+          node --check scripts/package-release.mjs
+          node --check scripts/release-manifest.mjs
+          node --check tests/release-smoke.mjs
+
       - name: Run unit and stdio E2E tests
         run: cargo test --all-targets

@@ -16,6 +16,50 @@ This page tracks what has been verified for `desk-pilot-mcp` across MCP clients.
 - 客户端兼容性与操作系统原生支持情况分开记录。
 - DSH 指 DeepSeek Harness。
 
+## P4 install and release status / P4 安装与发布状态
+
+The tag-triggered workflow `.github/workflows/release.yml` builds on native GitHub-hosted
+macOS ARM64, macOS Intel, Linux x86-64, Linux ARM64 and Windows x86-64 runners. It tests the
+package, smoke-tests the packaged binary in `demo`, then publishes five versioned archives and
+`SHA256SUMS` only after all jobs pass. The package tag must match the Cargo version. Releases
+are unsigned and are not macOS-notarized. No version tag has been published by P4 yet.
+
+P4 的 tag 发布流程会在原生 GitHub runner 上构建 macOS ARM64、macOS Intel、Linux x86-64、
+Linux ARM64 与 Windows x86-64。各平台先运行测试，再对打包后的二进制执行 `demo` MCP 冒烟测试；
+只有全部通过才发布五个版本化压缩包和 `SHA256SUMS`。tag 必须匹配 Cargo 版本。发布包没有签名，
+也未经过 macOS 公证。P4 尚未创建版本 tag。
+
+| Platform / 平台 | Build artifact / 构建产物 | Desktop support / 桌面支持 |
+|---|---|---|
+| macOS ARM64 | `aarch64-apple-darwin.tar.gz` | Native backend; permissions and real input still require host testing |
+| macOS Intel | `x86_64-apple-darwin.tar.gz` | Native backend; permissions and real input still require host testing |
+| Linux x86-64 / ARM64 | GNU tar.gz per architecture | Protocol and synthetic demo only; no live backend |
+| Windows x86-64 | MSVC zip | Protocol and synthetic demo only; no live backend |
+
+| 系统 | 构建产物 | 桌面支持 |
+|---|---|---|
+| macOS Apple Silicon | `aarch64-apple-darwin.tar.gz` | 原生后端；权限和真实输入仍需宿主实测 |
+| macOS Intel | `x86_64-apple-darwin.tar.gz` | 原生后端；权限和真实输入仍需宿主实测 |
+| Linux x86-64 / ARM64 | 各架构 GNU tar.gz | 仅协议与合成 demo，不支持真实桌面后端 |
+| Windows x86-64 | MSVC zip | 仅协议与合成 demo，不支持真实桌面后端 |
+
+Validate release helpers locally with an existing native build:
+
+可用本机原生构建验证发布脚本：
+
+```sh
+cargo build --release --locked
+node tests/release-smoke.mjs target/release/desk-pilot-mcp
+node scripts/package-release.mjs v0.1.0 aarch64-apple-darwin target/release/desk-pilot-mcp
+```
+
+Use a tag matching the package version to run the full cross-platform workflow. That publishing
+step is intentionally separate from branch pushes. See the [installation guide](./install.md)
+for archive verification and first-run steps.
+
+使用与 Cargo 包版本一致的 tag 才会启动完整跨平台发布流程。该发布动作与普通分支推送分离。
+归档校验和首次运行步骤见[安装指南](./install.md)。
+
 ## Compatibility matrix / 兼容性矩阵
 
 The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract, and P2 adds opaque `snapshot_id` binding, session-monotonic `@eN` refs, and live pre-dispatch target verification documented in [tool-contract.md](./tool-contract.md). P2 protocol behavior is verified on the isolated `demo` desktop via Rust stdio E2E and `tests/dsh-smoke.mjs` across two restarts, while live-dispatch verification branches are verified only with in-memory `MockBackend` unit tests (`dry_run: false`). Native macOS live verification, agent vision, and real desktop actions remain unverified for every row.
