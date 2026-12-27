@@ -51,6 +51,42 @@ For a client trial use a unique server name, a temporary configuration and `args
 
 客户端试用请用独立名称、临时配置和 `["demo"]` 参数。确认系统信息包含 `dry_run: true`、`DemoApp` 和演示模式说明。模拟画面上方为白色输入框，下方为橙色按钮，按钮中心逻辑坐标为 (250, 320)。模拟点击不会改变画面。原生操作请在单独授权的真实会话验证。
 
+## P3 reliability checks / P3 可靠性验证
+
+The following checks used temporary client homes and the synthetic `demo` server on macOS.
+No model turn or real keyboard input was involved. A transport failure can occur after a write.
+Reconnect, discard cached refs, observe the current state and check for partial input before acting.
+
+以下检查在 macOS 临时客户端环境中使用 `demo`，未调用模型或向真实桌面发送输入。
+连接断开时操作可能已经执行。重连后丢弃旧引用，重新观察界面并核对是否已输入部分内容。
+
+| Client | Failure observed / 故障 | Recovery observed / 恢复结果 |
+|---|---|---|
+| DSH MCP bridge | `list_windows` transport interrupted / 调用中途断开 | Remounted twice, 10 tools passed each time / 重挂两轮各通过 10 个工具 |
+| Codex app-server | `-32603 Transport closed` during `list_windows` | Fresh ephemeral thread after restart, 10 tools found, system info and window list returned / 重启后发现 10 个工具并恢复读取 |
+| Claude Code | `mcp get` reported `CONNECTION_CLOSED` on startup | `Connected` after replacing the failed launcher with demo / 仅验证恢复连接 |
+| Antigravity CLI | No schemas cached on startup failure / 启动失败时无工具缓存 | 10 fresh schemas after restart. ACP required authentication / 恢复 10 个工具定义，登录前未验证实际调用或断线提示 |
+
+For a mid-call disconnect use Node with `tests/disconnect-demo.mjs` and the absolute server binary
+as arguments. Call `get_system_info` then `list_windows`. The proxy exits before forwarding the latter.
+For a startup failure use `/usr/bin/false` in a disposable client profile. Restart with the actual
+binary and `demo`. Never replace a working profile for these tests.
+
+复现调用中断时，在临时客户端中让 Node 运行 `tests/disconnect-demo.mjs`，传入服务二进制的绝对路径。
+先调用 `get_system_info` 再调用 `list_windows`，代理会在转发后者前退出。启动失败可在临时配置中
+使用 `/usr/bin/false` 模拟。随后换回真实二进制与 `demo` 参数重启。
+
+```sh
+cargo test --locked --all-targets -- reliability_tests stdio_disconnect_in_flight_then_restart
+```
+
+Ten repetitions passed. Each checked 24 concurrent mock inputs and six demo processes with
+alternating normal completion and stdin closure during a batch. The mock checks action order,
+clipboard restoration and focus changes. They cannot prove when a native app consumes a paste.
+
+连续 10 轮通过。每轮核对 24 个模拟并发输入的动作顺序、剪贴板恢复和焦点变化，并启动 6 个
+演示进程，交替测试正常完成和批量请求提交后关闭标准输入。真实应用消费粘贴内容的时机仍待实测。
+
 ## Manual acceptance checklist / 手动验收清单
 
 Run each step for every target client and record pass, fail, or not applicable.

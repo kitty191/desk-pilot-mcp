@@ -124,6 +124,26 @@ reports whether the clipboard was restored with `clipboard_restored`. Restoratio
 动作结果；`click_ref` 同时返回 `snapshot_id`。`type_text` 用 `clipboard_restored` 报告剪贴板
 是否已恢复，该恢复是尽力而为。
 
+Keyboard requests share the server's writer lock through cleanup. The server checks the active
+application before each direct character, paste, hotkey and optional Enter. On focus loss, check
+for partial input. The OS can still switch fields or windows in the same application. Cancellation
+cannot retract an event already sent. Separate server processes do not share this lock.
+
+Clipboard mode backs up text or an empty clipboard. A failed backup, multiple items or non-text-only
+data stop the operation before paste. Formatting and other representations of text may be lost.
+`clipboard_changed` stops input when a conflicting copy is detected. `clipboard_restore_failed`
+means temporary text might remain. Inspect both the clipboard and the target before further action.
+External clipboard writes and forced process termination can still race cleanup.
+
+键盘请求在清理完成前持有当前服务进程的写锁。直接输入每个字符、粘贴、快捷键和可选回车之前，
+都会复核前台应用。焦点变化时应检查已输入的部分。同一应用内仍可能切换窗口或输入框，已发送的
+事件无法撤回。不同服务进程不共享写锁。
+
+剪贴板模式可恢复文本或空状态。备份失败、多条目或只有非文本内容时停止粘贴。富文本格式等
+附加内容可能丢失。检测到其他复制操作会以 `clipboard_changed` 停止。收到
+`clipboard_restore_failed` 时临时文本可能残留，请检查剪贴板和目标内容，避免重复输入。
+外部写入和进程强制终止仍可能打断恢复。
+
 Tool-level failures keep the MCP session alive and return an error object with three stable fields.
 
 工具级失败不会关闭 MCP 会话，并返回三个稳定字段。
