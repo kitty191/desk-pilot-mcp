@@ -1953,6 +1953,9 @@ impl ServerHandler for DeskPilotServer {
 }
 
 #[cfg(test)]
+mod p2_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{AppIdentity, MockBackend, RecordedAction};
@@ -2321,5 +2324,168 @@ mod tests {
         assert_eq!(res.content.len(), 2);
         assert!(matches!(res.content[0], ContentBlock::Image(_)));
         assert!(matches!(res.content[1], ContentBlock::Text(_)));
+    }
+
+    #[tokio::test]
+    async fn regression_a_stale_ref_after_second_snapshot_must_not_click_reordered_control() {
+        use crate::ui_tree::RawUiNode;
+
+        let mock = Arc::new(MockBackend::new());
+        *mock.raw_ui_nodes.lock().unwrap() = vec![RawUiNode {
+            role: "AXWindow".to_string(),
+            subrole: None,
+            identifier: None,
+            title: Some("Main Window".to_string()),
+            value: None,
+            description: None,
+            bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
+            enabled: true,
+            visible: true,
+            modal: false,
+            children: vec![
+                RawUiNode {
+                    role: "AXButton".to_string(),
+                    subrole: None,
+                    identifier: None,
+                    title: Some("Save".to_string()),
+                    value: None,
+                    description: None,
+                    bounds: Rect::new(200.0, 300.0, 100.0, 40.0),
+                    enabled: true,
+                    visible: true,
+                    modal: false,
+                    children: vec![],
+                },
+                RawUiNode {
+                    role: "AXButton".to_string(),
+                    subrole: None,
+                    identifier: None,
+                    title: Some("Delete".to_string()),
+                    value: None,
+                    description: None,
+                    bounds: Rect::new(340.0, 300.0, 100.0, 40.0),
+                    enabled: true,
+                    visible: true,
+                    modal: false,
+                    children: vec![],
+                },
+            ],
+        }];
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+
+        let tree1 = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: None,
+                max_depth: None,
+                max_nodes: None,
+            }))
+            .await
+            .unwrap();
+        let tree1_json = tree1.structured_content.unwrap();
+        let old_save_ref = tree1_json["elements"][0]["ref_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Reorder so "Delete" moves to index 0, then capture a second snapshot.
+        *mock.raw_ui_nodes.lock().unwrap() = vec![RawUiNode {
+            role: "AXWindow".to_string(),
+            subrole: None,
+            identifier: None,
+            title: Some("Main Window".to_string()),
+            value: None,
+            description: None,
+            bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
+            enabled: true,
+            visible: true,
+            modal: false,
+            children: vec![
+                RawUiNode {
+                    role: "AXButton".to_string(),
+                    subrole: None,
+                    identifier: None,
+                    title: Some("Delete".to_string()),
+                    value: None,
+                    description: None,
+                    bounds: Rect::new(200.0, 300.0, 100.0, 40.0),
+                    enabled: true,
+                    visible: true,
+                    modal: false,
+                    children: vec![],
+                },
+                RawUiNode {
+                    role: "AXButton".to_string(),
+                    subrole: None,
+                    identifier: None,
+                    title: Some("Save".to_string()),
+                    value: None,
+                    description: None,
+                    bounds: Rect::new(340.0, 300.0, 100.0, 40.0),
+                    enabled: true,
+                    visible: true,
+                    modal: false,
+                    children: vec![],
+                },
+            ],
+        }];
+        let _tree2 = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: None,
+                max_depth: None,
+                max_nodes: None,
+            }))
+            .await
+            .unwrap();
+
+        // Stale ref from tree1 (without snapshot_id) MUST be rejected and click nothing.
+        let stale_click = server
+            .click_ref(Parameters(ClickRefParams {
+                ref_id: old_save_ref,
+                snapshot_id: None,
+                button: ClickButtonParam::Left,
+                clicks: Some(1),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(stale_click.is_error, Some(true));
+        assert!(mock.recorded_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn regression_b_live_ui_mutation_after_single_read_must_block_stale_click() {
+        let mock = Arc::new(MockBackend::new());
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+
+        let tree = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: None,
+                max_depth: None,
+                max_nodes: None,
+            }))
+            .await
+            .unwrap();
+        let ref_id = tree.structured_content.unwrap()["elements"][0]["ref_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Mutate live UI without re-reading: disable and move the Submit button.
+        {
+            let mut nodes = mock.raw_ui_nodes.lock().unwrap();
+            nodes[0].children[0].enabled = false;
+            nodes[0].children[0].bounds = Rect::new(500.0, 400.0, 100.0, 40.0);
+        }
+
+        let res = server
+            .click_ref(Parameters(ClickRefParams {
+                ref_id,
+                snapshot_id: None,
+                button: ClickButtonParam::Left,
+                clicks: Some(1),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(res.is_error, Some(true));
+        assert!(mock.recorded_actions().is_empty());
     }
 }
