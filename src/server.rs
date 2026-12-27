@@ -3,7 +3,8 @@ mod error;
 use error::ToolError;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,19 +17,25 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::RwLock;
 
 use crate::config::ServerConfig;
 use crate::coords::{
     Point, Rect, ScreenshotMetadata, compute_scaled_dimensions, validate_point_in_displays,
     validate_region_in_displays,
 };
-use crate::platform::{MouseButton, PlatformBackend, ScreenshotTarget};
+use crate::platform::{
+    AppIdentity, MouseButton, PlatformBackend, PointHitResult, ScreenshotTarget, WindowInfo,
+};
 use crate::safety::{
     ActionRateLimiter, check_active_app_allowed, check_failsafe, check_target_app_allowed,
     normalize_hotkey,
 };
-use crate::ui_tree::{DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, UiRefCache};
+use crate::ui_tree::{
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, ExtractedUiTree, IdentityStatus, REF_CACHE_TTL,
+    ResolvedUiRef, TARGET_BOUNDS_TOLERANCE, UiRefCache, UiTreeError, WINDOW_BOUNDS_TOLERANCE,
+    WindowSnapshotContext, describe_element, extract_ui_tree, normalize_interactive_role,
+    rects_within_tolerance, semantic_subrole_metadata, verify_target_in_live_tree,
+};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -54,7 +61,7 @@ pub struct GetUiTreeParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
-    /// Maximum accessibility tree recursion depth (default: 8, range: 1..=20).
+    /// Maximum depth returned to the client (default: 8, range: 1..=20). Verification can scan deeper.
     #[serde(default)]
     #[schemars(range(min = 1, max = 20))]
     #[schemars(extend("default" = 8))]
@@ -88,9 +95,13 @@ impl From<ClickButtonParam> for MouseButton {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClickRefParams {
-    /// Short session reference ID returned by `get_ui_tree` (e.g. "@e5").
+    /// Session-unique reference ID returned by the latest `get_ui_tree` (e.g. "@e5").
     #[schemars(extend("pattern" = r"^\s*@e[0-9]+\s*$"))]
     pub ref_id: String,
+    /// Optional opaque `snapshot_id` returned by `get_ui_tree`. When provided, it must match the current active snapshot.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"^[A-Za-z0-9_-]+$"))]
+    pub snapshot_id: Option<String>,
     /// Mouse button to press: "left" (default) or "right".
     #[serde(default)]
     pub button: ClickButtonParam,
@@ -241,13 +252,25 @@ pub struct PressHotkeyParams {
 pub struct DeskPilotServer {
     config: Arc<ServerConfig>,
     backend: Arc<dyn PlatformBackend>,
-    ui_cache: Arc<RwLock<UiRefCache>>,
+    ui_cache: Arc<std::sync::Mutex<UiRefCache>>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    timeline_seq: Arc<AtomicU64>,
+    clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     rate_limiter: Arc<ActionRateLimiter>,
     tool_router: ToolRouter<Self>,
 }
 
 impl DeskPilotServer {
     pub fn new(config: ServerConfig, backend: Arc<dyn PlatformBackend>) -> Self {
+        Self::with_parts(config, backend, UiRefCache::new(), Arc::new(Instant::now))
+    }
+
+    fn with_parts(
+        config: ServerConfig,
+        backend: Arc<dyn PlatformBackend>,
+        cache: UiRefCache,
+        clock: Arc<dyn Fn() -> Instant + Send + Sync>,
+    ) -> Self {
         let cooldown = if config.dry_run {
             Duration::ZERO
         } else {
@@ -256,9 +279,21 @@ impl DeskPilotServer {
         Self {
             config: Arc::new(config),
             backend,
-            ui_cache: Arc::new(RwLock::new(UiRefCache::new())),
+            ui_cache: Arc::new(std::sync::Mutex::new(cache)),
+            mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            timeline_seq: Arc::new(AtomicU64::new(0)),
+            clock,
             rate_limiter: Arc::new(ActionRateLimiter::new(cooldown)),
             tool_router: Self::tool_router(),
+        }
+    }
+
+    fn record_mutation_committed(&self, focused_app: Option<(u32, &str)>) {
+        let seq = self.timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.advance_timeline_seq(seq);
+        if let Some((pid, name)) = focused_app {
+            cache.invalidate_if_different_pid(pid, name);
         }
     }
 
@@ -313,9 +348,12 @@ impl DeskPilotServer {
             })
     }
 
-    async fn ensure_optional_target_app(&self, app_name: Option<&str>) -> Result<bool, ToolError> {
+    async fn ensure_optional_target_app(
+        &self,
+        app_name: Option<&str>,
+    ) -> Result<(bool, Option<(u32, String)>), ToolError> {
         let Some(target) = app_name.map(str::trim) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if target.is_empty() {
             return Err(ToolError::Invalid(
@@ -324,25 +362,28 @@ impl DeskPilotServer {
         }
         check_target_app_allowed(Some(target), None, &self.config)?;
         if self.config.dry_run {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let backend = Arc::clone(&self.backend);
         let config = Arc::clone(&self.config);
         let target = target.to_owned();
-        let refocused = tokio::task::spawn_blocking(move || -> Result<bool, ToolError> {
-            Self::check_cursor(backend.as_ref(), &config)?;
-            if backend.is_target_frontmost(&target)? {
-                return Ok(false);
-            }
-            backend.focus_app(&target, false)?;
-            Ok(true)
-        })
-        .await??;
-        if refocused {
+        let focused =
+            tokio::task::spawn_blocking(move || -> Result<Option<(u32, String)>, ToolError> {
+                Self::check_cursor(backend.as_ref(), &config)?;
+                if backend.is_target_frontmost(&target)? {
+                    return Ok(None);
+                }
+                let identity = backend.focus_app(&target, false)?;
+                Ok(Some((identity.pid, identity.name)))
+            })
+            .await??;
+        if let Some((pid, ref name)) = focused {
+            self.record_mutation_committed(Some((pid, name.as_str())));
             tokio::time::sleep(Duration::from_millis(80)).await;
+            return Ok((true, focused));
         }
-        Ok(refocused)
+        Ok((false, None))
     }
 
     async fn validate_logical_point(&self, point: Point) -> Result<(), ToolError> {
@@ -364,6 +405,498 @@ fn should_use_clipboard(text: &str, mode: TypeTextMode) -> bool {
         TypeTextMode::Direct => false,
         TypeTextMode::Auto => !text.chars().all(|c| c.is_ascii() && !c.is_ascii_control()),
     }
+}
+
+fn resolve_window_snapshot_context(
+    pid: u32,
+    bundle_id: Option<String>,
+    extracted: &ExtractedUiTree,
+    windows: Option<&[WindowInfo]>,
+    frontmost_pid: Option<u32>,
+) -> WindowSnapshotContext {
+    let window_title = extracted.snapshot.window_title.clone();
+    let window_bounds = extracted.window_bounds;
+    let mut window_id = None;
+    let mut window_ambiguous = false;
+
+    if let Some(windows) = windows {
+        let mut candidates: Vec<&WindowInfo> = windows
+            .iter()
+            .filter(|w| w.pid == pid && !w.is_minimized && !w.is_stage_manager_thumbnail)
+            .collect();
+
+        if candidates.len() > 1
+            && let Some(bounds) = window_bounds
+        {
+            let by_bounds: Vec<&WindowInfo> = candidates
+                .iter()
+                .copied()
+                .filter(|w| rects_within_tolerance(w.bounds, bounds, WINDOW_BOUNDS_TOLERANCE))
+                .collect();
+            if !by_bounds.is_empty() {
+                candidates = by_bounds;
+            }
+        }
+
+        if candidates.len() > 1
+            && let Some(ref title) = window_title
+        {
+            let by_title: Vec<&WindowInfo> = candidates
+                .iter()
+                .copied()
+                .filter(|w| !w.title.is_empty() && w.title == *title)
+                .collect();
+            if !by_title.is_empty() {
+                candidates = by_title;
+            }
+        }
+
+        if candidates.len() == 1 {
+            window_id = Some(candidates[0].window_id);
+        } else if candidates.len() > 1 {
+            let front_matches: Vec<&WindowInfo> = candidates
+                .iter()
+                .copied()
+                .filter(|w| w.is_frontmost)
+                .collect();
+            if frontmost_pid == Some(pid) && front_matches.len() == 1 {
+                window_id = Some(front_matches[0].window_id);
+            } else {
+                window_ambiguous = true;
+            }
+        }
+    }
+
+    WindowSnapshotContext {
+        bundle_id,
+        window_id,
+        window_title,
+        window_bounds,
+        window_ambiguous,
+    }
+}
+
+fn verify_frontmost_matches_expected(
+    front: &AppIdentity,
+    expected: &ResolvedUiRef,
+) -> Result<(), ToolError> {
+    if expected.pid > 0 && front.pid != expected.pid {
+        return Err(UiTreeError::TargetChanged(format!(
+            "frontmost application is '{}' (pid {}), expected '{}' (pid {}).",
+            front.name, front.pid, expected.app_name, expected.pid
+        ))
+        .into());
+    }
+    if let (Some(exp_bid), Some(front_bid)) = (
+        expected.window.bundle_id.as_deref(),
+        front.bundle_id.as_deref(),
+    ) && exp_bid != front_bid
+    {
+        return Err(UiTreeError::TargetChanged(format!(
+            "frontmost application bundle_id is '{front_bid}', expected '{exp_bid}'."
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn verify_live_window_and_occlusion<'a>(
+    resolved: &ResolvedUiRef,
+    windows: &'a [WindowInfo],
+) -> Result<&'a WindowInfo, ToolError> {
+    if resolved.window.window_ambiguous {
+        return Err(UiTreeError::TargetChanged(
+            "multiple indistinguishable windows existed when this snapshot was captured; cannot uniquely verify the active window."
+                .into(),
+        )
+        .into());
+    }
+
+    let pid_windows: Vec<(usize, &WindowInfo)> = windows
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| w.pid == resolved.pid && !w.is_minimized)
+        .collect();
+
+    if pid_windows.is_empty() {
+        return Err(UiTreeError::TargetChanged(format!(
+            "no visible onscreen window found for '{}' (pid {}).",
+            resolved.app_name, resolved.pid
+        ))
+        .into());
+    }
+
+    let (active_z, active_win) = pid_windows
+        .iter()
+        .copied()
+        .find(|(_, w)| w.is_frontmost)
+        .or_else(|| {
+            pid_windows
+                .iter()
+                .copied()
+                .find(|(_, w)| !w.is_stage_manager_thumbnail)
+        })
+        .unwrap_or(pid_windows[0]);
+
+    if active_win.is_stage_manager_thumbnail {
+        return Err(UiTreeError::TargetChanged(format!(
+            "target window for '{}' is currently collapsed as a Stage Manager thumbnail.",
+            resolved.app_name
+        ))
+        .into());
+    }
+
+    if let Some(expected_wid) = resolved.window.window_id {
+        if active_win.window_id != expected_wid {
+            return Err(UiTreeError::TargetChanged(format!(
+                "active window for '{}' changed from window_id {expected_wid} to window_id {}.",
+                resolved.app_name, active_win.window_id
+            ))
+            .into());
+        }
+    } else if pid_windows
+        .iter()
+        .filter(|(_, w)| !w.is_stage_manager_thumbnail)
+        .count()
+        > 1
+    {
+        return Err(UiTreeError::TargetChanged(format!(
+            "multiple visible windows exist for '{}' (pid {}) and the original window was not uniquely bound.",
+            resolved.app_name, resolved.pid
+        ))
+        .into());
+    }
+
+    if let Some(ref exp_title) = resolved.window.window_title
+        && !active_win.title.is_empty()
+        && active_win.title != *exp_title
+    {
+        return Err(UiTreeError::TargetChanged(format!(
+            "active window title changed from '{exp_title}' to '{}'.",
+            active_win.title
+        ))
+        .into());
+    }
+
+    let target_center = resolved.element.center;
+    let target_bounds = resolved.element.bounds;
+
+    if !active_win.bounds.contains(target_center) {
+        return Err(UiTreeError::TargetChanged(format!(
+            "active window '{}' (window_id {}, bounds {:.0},{:.0} {:.0}x{:.0}) does not contain target click point ({:.1}, {:.1}).",
+            active_win.title,
+            active_win.window_id,
+            active_win.bounds.x,
+            active_win.bounds.y,
+            active_win.bounds.width,
+            active_win.bounds.height,
+            target_center.x,
+            target_center.y
+        ))
+        .into());
+    }
+
+    if let Some(snap_wb) = resolved.window.window_bounds
+        && !rects_within_tolerance(snap_wb, active_win.bounds, WINDOW_BOUNDS_TOLERANCE)
+    {
+        return Err(UiTreeError::TargetChanged(format!(
+            "active window geometry ({:.0},{:.0} {:.0}x{:.0}) differs from snapshot window geometry ({:.0},{:.0} {:.0}x{:.0}).",
+            active_win.bounds.x,
+            active_win.bounds.y,
+            active_win.bounds.width,
+            active_win.bounds.height,
+            snap_wb.x,
+            snap_wb.y,
+            snap_wb.width,
+            snap_wb.height
+        ))
+        .into());
+    }
+
+    for above in &windows[..active_z] {
+        if above.is_minimized || above.is_stage_manager_thumbnail {
+            continue;
+        }
+        if above.bounds.contains(target_center) || above.bounds.intersect(target_bounds).is_some() {
+            return Err(UiTreeError::TargetChanged(format!(
+                "target control is occluded by higher window '{}' (window_id {}, app '{}').",
+                above.title, above.window_id, above.app_name
+            ))
+            .into());
+        }
+    }
+
+    Ok(active_win)
+}
+
+fn verify_live_window_ax_consistency(
+    active_win: &WindowInfo,
+    live_extracted: &ExtractedUiTree,
+) -> Result<(), ToolError> {
+    if let Some(ax_bounds) = live_extracted.window_bounds
+        && !rects_within_tolerance(active_win.bounds, ax_bounds, WINDOW_BOUNDS_TOLERANCE)
+    {
+        return Err(UiTreeError::TargetChanged(format!(
+            "window server bounds ({:.0},{:.0} {:.0}x{:.0}) contradict accessibility window bounds ({:.0},{:.0} {:.0}x{:.0}).",
+            active_win.bounds.x,
+            active_win.bounds.y,
+            active_win.bounds.width,
+            active_win.bounds.height,
+            ax_bounds.x,
+            ax_bounds.y,
+            ax_bounds.width,
+            ax_bounds.height
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn is_explicit_overlay_hit_role(role: &str, subrole: Option<&str>) -> bool {
+    matches!(
+        role,
+        "AXSheet"
+            | "AXDialog"
+            | "AXPopover"
+            | "AXMenu"
+            | "AXWindow"
+            | "AXDrawer"
+            | "AXHelpTag"
+            | "AXApplication"
+            | "AXSystemWide"
+            | "Sheet"
+            | "Dialog"
+            | "Popover"
+            | "Menu"
+            | "Window"
+    ) || matches!(
+        subrole,
+        Some("AXDialog" | "AXSystemDialog" | "AXFloatingWindow" | "AXSystemFloatingWindow")
+    )
+}
+
+fn is_rect_contained_within(inner: Rect, outer: Rect, tolerance: f64) -> bool {
+    !inner.is_empty()
+        && !outer.is_empty()
+        && inner.x >= outer.x - tolerance
+        && inner.y >= outer.y - tolerance
+        && inner.x + inner.width <= outer.x + outer.width + tolerance
+        && inner.y + inner.height <= outer.y + outer.height + tolerance
+}
+
+fn verify_point_hit_result(
+    resolved: &ResolvedUiRef,
+    result: PointHitResult,
+) -> Result<(), ToolError> {
+    let hit = match result {
+        PointHitResult::Unsupported => return Ok(()),
+        PointHitResult::NoElement => {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test reported no element at target click point ({:.1}, {:.1}).",
+                resolved.element.center.x, resolved.element.center.y
+            ))
+            .into());
+        }
+        PointHitResult::Hit(hit) => hit,
+    };
+
+    if hit.pid != resolved.pid {
+        return Err(UiTreeError::TargetChanged(format!(
+            "point ({:.1}, {:.1}) is currently covered by another process (pid {}, expected pid {}).",
+            resolved.element.center.x, resolved.element.center.y, hit.pid, resolved.pid
+        ))
+        .into());
+    }
+
+    let raw_role = hit
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ToolError::from(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) returned no role attribute; cannot confirm target.",
+                resolved.element.center.x, resolved.element.center.y
+            )))
+        })?;
+
+    let hit_bounds = hit.bounds.filter(|b| !b.is_empty()).ok_or_else(|| {
+        ToolError::from(UiTreeError::TargetChanged(format!(
+            "accessibility hit-test at ({:.1}, {:.1}) returned no valid bounds for '{raw_role}'; cannot confirm target.",
+            resolved.element.center.x, resolved.element.center.y
+        )))
+    })?;
+
+    if is_explicit_overlay_hit_role(raw_role, hit.subrole.as_deref()) {
+        return Err(UiTreeError::TargetChanged(format!(
+            "accessibility hit-test at ({:.1}, {:.1}) landed on overlay/window role '{raw_role}' covering target.",
+            resolved.element.center.x, resolved.element.center.y
+        ))
+        .into());
+    }
+
+    let hit_id = hit
+        .identifier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hit_title = hit
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. Independent interactive control: must match role, subrole, identifier, title, and bounds.
+    if let Some(hit_role) = normalize_interactive_role(raw_role, hit.subrole.as_deref()) {
+        if hit_role != resolved.fingerprint.role {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) resolved to a conflicting interactive control ({}, expected {}).",
+                resolved.element.center.x,
+                resolved.element.center.y,
+                describe_element(hit_role, hit_title),
+                describe_element(
+                    &resolved.fingerprint.role,
+                    resolved.fingerprint.title.as_deref()
+                )
+            ))
+            .into());
+        }
+
+        let (norm_hit_subrole, _) = semantic_subrole_metadata(hit.subrole.as_deref());
+        let expected_subrole = resolved.fingerprint.subrole.as_deref();
+        if norm_hit_subrole != expected_subrole {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) returned conflicting subrole '{}' (expected '{}').",
+                resolved.element.center.x, resolved.element.center.y,
+                norm_hit_subrole.unwrap_or("<none>"), expected_subrole.unwrap_or("<none>")
+            ))
+            .into());
+        }
+
+        if let Some(hid) = hit_id
+            && resolved.fingerprint.identifier.as_deref() != Some(hid)
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) returned a different identifier ('{hid}', expected '{}').",
+                resolved.element.center.x,
+                resolved.element.center.y,
+                resolved.fingerprint.identifier.as_deref().unwrap_or("<none>")
+            ))
+            .into());
+        }
+
+        if let (Some(ht), Some(et)) = (hit_title, resolved.fingerprint.title.as_deref())
+            && ht != et
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) resolved to a different control ({}).",
+                resolved.element.center.x,
+                resolved.element.center.y,
+                describe_element(hit_role, Some(ht))
+            ))
+            .into());
+        }
+
+        if !rects_within_tolerance(hit_bounds, resolved.element.bounds, TARGET_BOUNDS_TOLERANCE) {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test at ({:.1}, {:.1}) returned a control with conflicting bounds ({:.1},{:.1} {:.1}x{:.1}).",
+                resolved.element.center.x,
+                resolved.element.center.y,
+                hit_bounds.x,
+                hit_bounds.y,
+                hit_bounds.width,
+                hit_bounds.height
+            ))
+            .into());
+        }
+
+        return Ok(());
+    }
+
+    // 2. Interactive row targets (`SidebarItem` / `ListItem`) hitting their own `AXRow`/`AXCell`.
+    if matches!(
+        resolved.fingerprint.role.as_str(),
+        "SidebarItem" | "ListItem"
+    ) && matches!(raw_role, "AXRow" | "Row" | "AXCell" | "Cell")
+    {
+        if !is_rect_contained_within(hit_bounds, resolved.element.bounds, TARGET_BOUNDS_TOLERANCE) {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test row/cell bounds ({:.1},{:.1} {:.1}x{:.1}) extend outside target row.",
+                hit_bounds.x, hit_bounds.y, hit_bounds.width, hit_bounds.height
+            ))
+            .into());
+        }
+        if let Some(hid) = hit_id
+            && resolved.fingerprint.identifier.as_deref() != Some(hid)
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test row/cell returned conflicting identifier '{hid}'."
+            ))
+            .into());
+        }
+        if let (Some(ht), Some(et)) = (hit_title, resolved.fingerprint.title.as_deref())
+            && ht != et
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "accessibility hit-test row/cell returned conflicting title '{ht}' (expected '{et}')."
+            ))
+            .into());
+        }
+        return Ok(());
+    }
+
+    // 3. Proven decorative non-interactive child (`AXStaticText` / `AXImage`) strictly contained
+    // inside the target's bounds with consistent attribution.
+    if matches!(
+        raw_role,
+        "AXStaticText" | "StaticText" | "AXImage" | "Image"
+    ) {
+        let contains_point = hit_bounds.contains(resolved.element.center)
+            || is_rect_contained_within(
+                Rect::new(
+                    resolved.element.center.x,
+                    resolved.element.center.y,
+                    0.5,
+                    0.5,
+                ),
+                hit_bounds,
+                TARGET_BOUNDS_TOLERANCE,
+            );
+        if !is_rect_contained_within(hit_bounds, resolved.element.bounds, TARGET_BOUNDS_TOLERANCE)
+            || !contains_point
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "decorative hit '{raw_role}' ({:.1},{:.1} {:.1}x{:.1}) is not strictly contained within target bounds.",
+                hit_bounds.x, hit_bounds.y, hit_bounds.width, hit_bounds.height
+            ))
+            .into());
+        }
+        if let (Some(hid), Some(exp_id)) = (hit_id, resolved.fingerprint.identifier.as_deref())
+            && hid != exp_id
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "decorative hit '{raw_role}' returned conflicting identifier '{hid}' (expected '{exp_id}')."
+            ))
+            .into());
+        }
+        if let (Some(ht), Some(et)) = (hit_title, resolved.fingerprint.title.as_deref())
+            && ht != et
+        {
+            return Err(UiTreeError::TargetChanged(format!(
+                "decorative hit '{raw_role}' returned conflicting label '{ht}' (expected '{et}')."
+            ))
+            .into());
+        }
+        return Ok(());
+    }
+
+    // 4. Reject unknown or non-target container roles conservatively rather than assuming they
+    // are decorative children.
+    Err(UiTreeError::TargetChanged(format!(
+        "accessibility hit-test at ({:.1}, {:.1}) returned unexpected non-target role '{raw_role}'.",
+        resolved.element.center.x, resolved.element.center.y
+    ))
+    .into())
 }
 
 #[tool_router]
@@ -461,6 +994,7 @@ impl DeskPilotServer {
         if let Err(err) = check_target_app_allowed(Some(trimmed), None, &self.config) {
             return Ok(Self::tool_err(err));
         }
+        let _mutation_guard = self.mutation_lock.lock().await;
         if let Err(err) = self.enforce_mutation_guardrails().await {
             return Ok(Self::tool_err(err));
         }
@@ -482,18 +1016,22 @@ impl DeskPilotServer {
                 .await;
 
         match result {
-            Ok(Ok(identity)) => Ok(CallToolResult::structured(json!({
-                "dry_run": false,
-                "action": "focus_app",
-                "focused": true,
-                "app": identity,
-            }))),
+            Ok(Ok(identity)) => {
+                self.record_mutation_committed(Some((identity.pid, identity.name.as_str())));
+                Ok(CallToolResult::structured(json!({
+                    "dry_run": false,
+                    "action": "focus_app",
+                    "focused": true,
+                    "app": identity,
+                })))
+            }
             Ok(Err(err)) => Ok(Self::tool_err(err)),
             Err(join_err) => Ok(Self::tool_err(join_err)),
         }
     }
 
-    /// Inspect interactive controls through the Accessibility tree and cache short `@e1..@eN` refs.
+    /// Inspect interactive controls through the Accessibility tree and publish a snapshot with an
+    /// opaque `snapshot_id` and session-unique monotonic `@eN` refs (not always starting at `@e1`).
     /// Refresh the snapshot after focus, layout, navigation, or timeout changes.
     #[tool(
         name = "get_ui_tree",
@@ -522,20 +1060,49 @@ impl DeskPilotServer {
             return Ok(Self::invalid("app_name must not be blank when specified"));
         }
         let app_name = params.app_name;
+        let read_seq = self.timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
 
         let backend = Arc::clone(&self.backend);
         let result = tokio::task::spawn_blocking(move || {
-            backend.read_ui_tree(app_name.as_deref(), max_depth, max_nodes)
+            let capture = backend.read_raw_ui_tree(app_name.as_deref(), max_depth, max_nodes)?;
+            let windows = backend.list_windows().ok();
+            let frontmost_pid = backend.get_frontmost_app().ok().flatten().map(|a| a.pid);
+            let extracted = extract_ui_tree(
+                &capture.roots,
+                capture.app_name,
+                capture.pid,
+                capture.window_title,
+                capture.window_bounds,
+                max_depth,
+                max_nodes,
+                capture.raw_truncated,
+            );
+            let window_ctx = resolve_window_snapshot_context(
+                capture.pid,
+                capture.bundle_id,
+                &extracted,
+                windows.as_deref(),
+                frontmost_pid,
+            );
+            Ok::<_, crate::platform::PlatformError>((extracted, window_ctx))
         })
         .await;
 
         match result {
-            Ok(Ok(snapshot)) => {
-                {
-                    let mut cache = self.ui_cache.write().await;
-                    cache.store(&snapshot);
-                }
-                match serde_json::to_value(&snapshot) {
+            Ok(Ok((extracted, window_ctx))) => {
+                let published = {
+                    let mut cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    match cache.publish_extracted_at(
+                        read_seq,
+                        extracted,
+                        window_ctx,
+                        (self.clock)(),
+                    ) {
+                        Ok(snap) => snap,
+                        Err(err) => return Ok(Self::tool_err(err)),
+                    }
+                };
+                match serde_json::to_value(&published) {
                     Ok(val) => Ok(CallToolResult::structured(val)),
                     Err(e) => Ok(Self::tool_err(e)),
                 }
@@ -545,8 +1112,9 @@ impl DeskPilotServer {
         }
     }
 
-    /// Click an enabled interactive element by its cached `@eN` reference from the latest UI tree.
-    /// Never invent or reuse a ref after the window state changes.
+    /// Click an enabled interactive element using its session-unique `@eN` ref (and optional
+    /// `snapshot_id`) from the latest `get_ui_tree`. Live clicks re-verify app, window, identity,
+    /// enabled state, visibility, and bounds before dispatch. Refresh `get_ui_tree` on stale errors.
     #[tool(
         name = "click_ref",
         annotations(
@@ -569,98 +1137,317 @@ impl DeskPilotServer {
         }
 
         let resolved = {
-            let cache = self.ui_cache.read().await;
-            match cache.resolve_with_owner(&params.ref_id) {
+            let cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match cache.resolve_with_owner_at(
+                &params.ref_id,
+                params.snapshot_id.as_deref(),
+                (self.clock)(),
+                REF_CACHE_TTL,
+            ) {
                 Ok(r) => r,
                 Err(err) => return Ok(Self::tool_err(err)),
             }
         };
-        let element = resolved.element;
 
-        if let Err(err) = check_target_app_allowed(Some(&resolved.app_name), None, &self.config) {
+        // Reject disabled controls, policy-blocked apps, and unidentifiable targets before any
+        // focus, rate-limit, or pointer side effects.
+        if !resolved.element.enabled {
+            return Ok(Self::tool_err(UiTreeError::ElementDisabled {
+                ref_id: resolved.element.ref_id.clone(),
+                target_label: describe_element(
+                    &resolved.element.role,
+                    resolved.element.title.as_deref(),
+                ),
+            }));
+        }
+        if let Err(err) = check_target_app_allowed(
+            Some(&resolved.app_name),
+            resolved.window.bundle_id.as_deref(),
+            &self.config,
+        ) {
             return Ok(Self::tool_err(err));
         }
-        if let Err(err) = self.validate_logical_point(element.center).await {
-            return Ok(Self::tool_err(err));
-        }
-        if let Err(err) = self.enforce_mutation_guardrails().await {
+        if let Err(err) = self.validate_logical_point(resolved.element.center).await {
             return Ok(Self::tool_err(err));
         }
 
         let button: MouseButton = params.button.into();
         if self.config.dry_run {
+            if let Err(err) = self.enforce_mutation_guardrails().await {
+                return Ok(Self::tool_err(err));
+            }
             return Ok(CallToolResult::structured(json!({
                 "dry_run": true,
                 "action": "click_ref",
-                "ref_id": element.ref_id,
+                "snapshot_id": resolved.snapshot_id,
+                "ref_id": resolved.element.ref_id,
                 "app_name": resolved.app_name,
                 "pid": resolved.pid,
-                "role": element.role,
-                "title": element.title,
+                "role": resolved.element.role,
+                "title": resolved.element.title,
                 "button": params.button,
                 "clicks": clicks,
-                "clicked_at": element.center,
-                "enabled": element.enabled,
+                "clicked_at": resolved.element.center,
+                "enabled": resolved.element.enabled,
             })));
         }
 
-        // Guard against Stage Manager / MCP host focus theft: if the app that owns the
-        // cached UI snapshot is no longer frontmost, re-activate it by PID before clicking.
-        let mut refocused = false;
-        if resolved.pid > 0 {
+        // Reject targets whose snapshot identity is already ambiguous, unproven due to incomplete
+        // traversal, or lacks evidence before attempting any window focus change.
+        match resolved.identity_status {
+            IdentityStatus::UniqueByIdentifier | IdentityStatus::UniqueBySemanticContext => {}
+            IdentityStatus::Ambiguous { count } => {
+                return Ok(Self::tool_err(UiTreeError::TargetChanged(format!(
+                    "{} matches {count} indistinguishable controls in the snapshot and cannot be uniquely verified.",
+                    describe_element(&resolved.element.role, resolved.element.title.as_deref())
+                ))));
+            }
+            IdentityStatus::IncompleteTraversal => {
+                return Ok(Self::tool_err(UiTreeError::TargetChanged(format!(
+                    "accessibility tree traversal was incomplete when {} was snapshotted, so uniqueness could not be proven.",
+                    describe_element(&resolved.element.role, resolved.element.title.as_deref())
+                ))));
+            }
+            IdentityStatus::InsufficientEvidence => {
+                return Ok(Self::tool_err(UiTreeError::TargetChanged(format!(
+                    "{} lacks an identifier, title, description, or semantic subrole for safe verification.",
+                    resolved.element.role
+                ))));
+            }
+        }
+        if resolved.window.window_ambiguous {
+            return Ok(Self::tool_err(UiTreeError::TargetChanged(
+                "multiple indistinguishable windows existed when this snapshot was captured; cannot uniquely verify the active window."
+                    .into(),
+            )));
+        }
+
+        let _mutation_guard = self.mutation_lock.lock().await;
+
+        // Re-check snapshot currency once mutation_lock is acquired.
+        {
+            let cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = cache.ensure_snapshot_current_at(
+                &resolved.snapshot_id,
+                (self.clock)(),
+                REF_CACHE_TTL,
+            ) {
+                return Ok(Self::tool_err(err));
+            }
+        }
+
+        // Pre-rate-limit safety check (failsafe + active app blocklist + frontmost readability)
+        // so blocked/failsafe states never consume a rate-limit slot or trigger focus side effects.
+        {
+            let backend_pre = Arc::clone(&self.backend);
+            let config = Arc::clone(&self.config);
+            let pre_safety = tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
+                Self::check_cursor(backend_pre.as_ref(), &config)?;
+                let current = Self::active_app(backend_pre.as_ref())?;
+                check_active_app_allowed(
+                    Some(&current.name),
+                    current.bundle_id.as_deref(),
+                    &config,
+                )?;
+                Ok(())
+            })
+            .await;
+
+            match pre_safety {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Ok(Self::tool_err(err)),
+                Err(join_err) => return Ok(Self::tool_err(join_err)),
+            }
+        }
+
+        // Apply cooldown/burst rate limit before any focus side effect and before final live
+        // verification so rate-limited calls never refocus and changes during cooldown are caught.
+        if let Err(err) = self.rate_limiter.acquire().await {
+            return Ok(Self::tool_err(err));
+        }
+
+        // Ensure no newer snapshot was published during rate-limit wait.
+        {
+            let cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = cache.ensure_snapshot_current_at(
+                &resolved.snapshot_id,
+                (self.clock)(),
+                REF_CACHE_TTL,
+            ) {
+                return Ok(Self::tool_err(err));
+            }
+        }
+
+        // Re-check failsafe & active app after rate-limit wait, then re-verify snapshot currency
+        // right before calling `focus_pid` so a newly published snapshot never triggers stale refocus.
+        let refocused = {
             let backend_focus = Arc::clone(&self.backend);
+            let config = Arc::clone(&self.config);
+            let ui_cache = Arc::clone(&self.ui_cache);
+            let timeline_seq = Arc::clone(&self.timeline_seq);
+            let clock = Arc::clone(&self.clock);
+            let expected_snapshot_id = resolved.snapshot_id.clone();
             let owner_pid = resolved.pid;
             let focus_check = tokio::task::spawn_blocking(move || -> Result<bool, ToolError> {
+                Self::check_cursor(backend_focus.as_ref(), &config)?;
                 let current = Self::active_app(backend_focus.as_ref())?;
-                if current.pid == owner_pid {
+                check_active_app_allowed(
+                    Some(&current.name),
+                    current.bundle_id.as_deref(),
+                    &config,
+                )?;
+                if owner_pid == 0 || current.pid == owner_pid {
                     return Ok(false);
+                }
+                {
+                    let cache = ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.ensure_snapshot_current_at(
+                        &expected_snapshot_id,
+                        (clock)(),
+                        REF_CACHE_TTL,
+                    )?;
                 }
                 backend_focus
                     .focus_pid(owner_pid)
                     .map_err(ToolError::Platform)?;
+                {
+                    let seq = timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut cache = ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.advance_timeline_seq(seq);
+                }
                 Ok(true)
             })
             .await;
 
             match focus_check {
                 Ok(Ok(did_refocus)) => {
-                    refocused = did_refocus;
-                    if refocused {
+                    if did_refocus {
                         tokio::time::sleep(Duration::from_millis(120)).await;
-                        if let Err(err) = self.enforce_mutation_guardrails().await {
+                        let cache = self.ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(err) = cache.ensure_snapshot_current_at(
+                            &resolved.snapshot_id,
+                            (self.clock)(),
+                            REF_CACHE_TTL,
+                        ) {
                             return Ok(Self::tool_err(err));
                         }
                     }
+                    did_refocus
                 }
                 Ok(Err(err)) => return Ok(Self::tool_err(err)),
-                Err(join_err) => {
-                    return Ok(Self::tool_err(join_err));
-                }
+                Err(join_err) => return Ok(Self::tool_err(join_err)),
             }
-        }
+        };
 
-        let backend = Arc::clone(&self.backend);
-        let center = element.center;
-        let result = tokio::task::spawn_blocking(move || {
-            backend.mouse_click(center.x, center.y, button, clicks)
-        })
-        .await;
+        // Live pre-dispatch verification + final post-AX safety/frontmost/snapshot re-check +
+        // single HID mouse click in one blocking execution unit (no extra thread-pool re-queue
+        // between final check and dispatch; `ui_cache` lock is never held across OS calls).
+        let dispatch_result = {
+            let backend = Arc::clone(&self.backend);
+            let config = Arc::clone(&self.config);
+            let ui_cache = Arc::clone(&self.ui_cache);
+            let timeline_seq = Arc::clone(&self.timeline_seq);
+            let clock = Arc::clone(&self.clock);
+            let expected = resolved.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), ToolError> {
+                Self::check_cursor(backend.as_ref(), &config)?;
+                let front = Self::active_app(backend.as_ref())?;
+                check_active_app_allowed(Some(&front.name), front.bundle_id.as_deref(), &config)?;
+                verify_frontmost_matches_expected(&front, &expected)?;
 
-        match result {
+                let displays = backend.get_displays()?;
+                validate_point_in_displays(expected.element.center, &displays)?;
+
+                let windows = backend.list_windows()?;
+                let active_win = verify_live_window_and_occlusion(&expected, &windows)?;
+
+                let live_capture = backend.read_raw_ui_tree_for_pid(
+                    expected.pid,
+                    expected.max_depth,
+                    expected.max_nodes,
+                )?;
+                let live_extracted = extract_ui_tree(
+                    &live_capture.roots,
+                    live_capture.app_name,
+                    live_capture.pid,
+                    live_capture.window_title,
+                    live_capture.window_bounds,
+                    expected.max_depth,
+                    expected.max_nodes,
+                    live_capture.raw_truncated,
+                );
+                verify_live_window_ax_consistency(active_win, &live_extracted)?;
+                let live_el = verify_target_in_live_tree(
+                    &expected.element.ref_id,
+                    &expected.fingerprint,
+                    expected.identity_status,
+                    &expected.window,
+                    &live_extracted,
+                )?;
+                validate_point_in_displays(live_el.center, &displays)?;
+
+                let hit_result = backend.hit_test_point(expected.element.center)?;
+                verify_point_hit_result(&expected, hit_result)?;
+
+                // Re-query WindowServer after slow AX walk and hit-test to catch same-PID window
+                // replacement, geometry drift, or new Z-order occlusion that occurred mid-walk.
+                let post_windows = backend.list_windows()?;
+                let post_active_win = verify_live_window_and_occlusion(&expected, &post_windows)?;
+                verify_live_window_ax_consistency(post_active_win, &live_extracted)?;
+
+                // Final safety, frontmost, and snapshot currency check immediately before the
+                // first pointer side effect, catching any change that occurred during AX walk
+                // or post-walk window re-verification.
+                Self::check_cursor(backend.as_ref(), &config)?;
+                let final_front = Self::active_app(backend.as_ref())?;
+                check_active_app_allowed(
+                    Some(&final_front.name),
+                    final_front.bundle_id.as_deref(),
+                    &config,
+                )?;
+                verify_frontmost_matches_expected(&final_front, &expected)?;
+
+                {
+                    let mut cache = ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.ensure_snapshot_current_at(
+                        &expected.snapshot_id,
+                        (clock)(),
+                        REF_CACHE_TTL,
+                    )?;
+                    let pre_seq = timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    cache.advance_timeline_seq(pre_seq);
+                }
+
+                let center = expected.element.center;
+                backend.mouse_click(center.x, center.y, button, clicks)?;
+
+                {
+                    let post_seq = timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                    let mut cache = ui_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.advance_timeline_seq(post_seq);
+                }
+
+                Ok(())
+            })
+            .await
+        };
+
+        match dispatch_result {
             Ok(Ok(())) => Ok(CallToolResult::structured(json!({
                 "dry_run": false,
                 "action": "click_ref",
                 "clicked": true,
-                "ref_id": element.ref_id,
+                "snapshot_id": resolved.snapshot_id,
+                "ref_id": resolved.element.ref_id,
                 "app_name": resolved.app_name,
                 "pid": resolved.pid,
                 "refocused": refocused,
-                "role": element.role,
-                "title": element.title,
+                "role": resolved.element.role,
+                "title": resolved.element.title,
                 "button": params.button,
                 "clicks": clicks,
-                "clicked_at": element.center,
-                "enabled": element.enabled,
+                "clicked_at": resolved.element.center,
+                "enabled": resolved.element.enabled,
             }))),
             Ok(Err(err)) => Ok(Self::tool_err(err)),
             Err(join_err) => Ok(Self::tool_err(join_err)),
@@ -822,6 +1609,7 @@ impl DeskPilotServer {
             _ => None,
         };
 
+        let _mutation_guard = self.mutation_lock.lock().await;
         if let Err(err) = self.enforce_mutation_guardrails().await {
             return Ok(Self::tool_err(err));
         }
@@ -837,6 +1625,7 @@ impl DeskPilotServer {
             })));
         }
 
+        self.record_mutation_committed(None);
         let backend = Arc::clone(&self.backend);
         let action = params.action;
         let result = tokio::task::spawn_blocking(move || match action {
@@ -854,6 +1643,7 @@ impl DeskPilotServer {
             }
         })
         .await;
+        self.record_mutation_committed(None);
 
         match result {
             Ok(Ok(())) => Ok(CallToolResult::structured(json!({
@@ -889,6 +1679,7 @@ impl DeskPilotServer {
         if let Err(err) = self.validate_logical_point(pt).await {
             return Ok(Self::tool_err(err));
         }
+        let _mutation_guard = self.mutation_lock.lock().await;
         if let Err(err) = self.enforce_mutation_guardrails().await {
             return Ok(Self::tool_err(err));
         }
@@ -904,10 +1695,12 @@ impl DeskPilotServer {
             })));
         }
 
+        self.record_mutation_committed(None);
         let backend = Arc::clone(&self.backend);
         let dx = params.delta_x;
         let dy = params.delta_y;
         let result = tokio::task::spawn_blocking(move || backend.scroll(pt.x, pt.y, dx, dy)).await;
+        self.record_mutation_committed(None);
 
         match result {
             Ok(Ok(())) => Ok(CallToolResult::structured(json!({
@@ -945,7 +1738,8 @@ impl DeskPilotServer {
                 "text must not be empty unless press_enter is true",
             ));
         }
-        let refocused = match self
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (refocused, _focused) = match self
             .ensure_optional_target_app(params.app_name.as_deref())
             .await
         {
@@ -970,6 +1764,8 @@ impl DeskPilotServer {
                 "press_enter": params.press_enter,
             })));
         }
+
+        self.record_mutation_committed(None);
 
         let mut clipboard_restored = false;
         if !params.text.is_empty() {
@@ -1055,6 +1851,7 @@ impl DeskPilotServer {
             }
         }
 
+        self.record_mutation_committed(None);
         Ok(CallToolResult::structured(json!({
             "dry_run": false,
             "action": "type_text",
@@ -1088,7 +1885,8 @@ impl DeskPilotServer {
             Err(err) => return Ok(Self::tool_err(err)),
         };
 
-        let refocused = match self
+        let _mutation_guard = self.mutation_lock.lock().await;
+        let (refocused, _focused) = match self
             .ensure_optional_target_app(params.app_name.as_deref())
             .await
         {
@@ -1108,9 +1906,11 @@ impl DeskPilotServer {
             })));
         }
 
+        self.record_mutation_committed(None);
         let backend = Arc::clone(&self.backend);
         let canonical = normalized.canonical.clone();
         let result = tokio::task::spawn_blocking(move || backend.press_hotkey(&normalized)).await;
+        self.record_mutation_committed(None);
 
         match result {
             Ok(Ok(())) => Ok(CallToolResult::structured(json!({
@@ -1129,7 +1929,7 @@ impl DeskPilotServer {
 #[tool_handler(
     router = self.tool_router,
     name = "desk-pilot-mcp",
-    instructions = "Use get_system_info first when desktop state is unknown, then list_windows or focus_app to confirm the target. Prefer get_ui_tree followed by click_ref for supported controls. Refresh the UI tree after focus, navigation, layout, or any snapshot_expired or ref_not_found error. All coordinates are OS logical screen points, never Retina pixels. For screenshots, use origin_x plus image pixels divided by effective_scale_x/y, and if the client cannot render images use get_ui_tree or stop instead of guessing. Treat isError with code, message, and next_step as actionable recovery guidance. Never disable safety policy or retry a mutation blindly. Verify the result or UI state after each mutation."
+    instructions = "Use get_system_info first when desktop state is unknown, then list_windows or focus_app to confirm the target. Prefer get_ui_tree followed by click_ref for supported controls, passing snapshot_id alongside ref_id when supported; refs are monotonic per session and do not restart at @e1. Refresh get_ui_tree and re-check roles and labels after focus, navigation, layout changes, or any snapshot_expired, snapshot_mismatch, ref_not_found, target_changed, or element_disabled error. All coordinates are OS logical screen points, never Retina pixels. For screenshots, use origin_x plus image pixels divided by effective_scale_x/y, and if the client cannot render images use get_ui_tree or stop instead of guessing. Treat isError with code, message, and next_step as actionable recovery guidance. Never disable safety policy or retry a mutation blindly. Verify the result or UI state after each mutation."
 )]
 impl ServerHandler for DeskPilotServer {
     async fn call_tool(
@@ -1166,6 +1966,7 @@ mod tests {
         let res = server
             .click_ref(Parameters(ClickRefParams {
                 ref_id: "@e1".to_string(),
+                snapshot_id: None,
                 button: ClickButtonParam::Left,
                 clicks: Some(1),
             }))
@@ -1187,6 +1988,7 @@ mod tests {
         let click_res = server
             .click_ref(Parameters(ClickRefParams {
                 ref_id: "@e1".to_string(),
+                snapshot_id: None,
                 button: ClickButtonParam::Left,
                 clicks: Some(2),
             }))
@@ -1387,6 +2189,7 @@ mod tests {
         let click_res = server
             .click_ref(Parameters(ClickRefParams {
                 ref_id: "@e1".to_string(),
+                snapshot_id: None,
                 button: ClickButtonParam::Left,
                 clicks: Some(1),
             }))

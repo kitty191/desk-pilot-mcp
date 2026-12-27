@@ -35,6 +35,7 @@ impl ToolError {
         // Never infer recovery from localized backend messages or retry a write automatically.
         let (code, next_step) = match &self {
             Self::Invalid(_)
+            | Self::Reference(UiTreeError::InvalidSnapshotId(_))
             | Self::Safety(SafetyError::InvalidHotkey(_))
             | Self::Coordinates(
                 CoordError::InvalidDimensions { .. } | CoordError::NonFinite { .. },
@@ -59,13 +60,29 @@ impl ToolError {
                 "no_snapshot",
                 "Call get_ui_tree for the intended app before click_ref.",
             ),
+            Self::Reference(UiTreeError::SnapshotMismatch { .. }) => (
+                "snapshot_mismatch",
+                "Call get_ui_tree again, verify the target's role and label, and use the matching snapshot_id and ref_id.",
+            ),
             Self::Reference(UiTreeError::RefNotFound { .. }) => (
                 "ref_not_found",
-                "Refresh get_ui_tree and select the intended control again.",
+                "Call get_ui_tree again, verify the target's role and label, and select a fresh ref_id.",
             ),
             Self::Reference(UiTreeError::SnapshotExpired { .. }) => (
                 "snapshot_expired",
-                "Refresh get_ui_tree and select the intended control again.",
+                "Call get_ui_tree again, verify the target's role and label, and select a fresh ref_id.",
+            ),
+            Self::Reference(UiTreeError::ElementDisabled { .. }) => (
+                "element_disabled",
+                "Call get_ui_tree again, check whether the control is enabled, and choose an enabled control.",
+            ),
+            Self::Reference(UiTreeError::TargetChanged(_) | UiTreeError::SnapshotSuperseded) => (
+                "target_changed",
+                "Call get_ui_tree again, verify the target's role, label, and window state, and select a fresh ref_id.",
+            ),
+            Self::Reference(UiTreeError::CounterOverflow { .. }) => (
+                "internal_error",
+                "Restart the MCP server session and call get_ui_tree again.",
             ),
             Self::Safety(SafetyError::BlockedApp { .. }) => {
                 ("blocked_app", "Stop. The application is blocked by policy.")

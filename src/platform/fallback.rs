@@ -3,10 +3,9 @@
 use crate::coords::{DisplayInfo, Point};
 use crate::platform::{
     AppIdentity, CapturedImage, MouseButton, PermissionStatus, PlatformBackend, PlatformError,
-    ScreenshotTarget, WindowInfo,
+    RawUiTreeCapture, ScreenshotTarget, WindowInfo,
 };
 use crate::safety::NormalizedHotkey;
-use crate::ui_tree::UiTreeSnapshot;
 
 /// Graceful fallback backend for non-macOS platforms (Linux / Windows).
 ///
@@ -76,12 +75,21 @@ impl PlatformBackend for FallbackBackend {
         Err(self.unsupported("focus_pid"))
     }
 
-    fn read_ui_tree(
+    fn read_raw_ui_tree(
         &self,
         _app_name: Option<&str>,
         _max_depth: usize,
         _max_nodes: usize,
-    ) -> Result<UiTreeSnapshot, PlatformError> {
+    ) -> Result<RawUiTreeCapture, PlatformError> {
+        Err(self.unsupported("get_ui_tree"))
+    }
+
+    fn read_raw_ui_tree_for_pid(
+        &self,
+        _pid: u32,
+        _max_depth: usize,
+        _max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError> {
         Err(self.unsupported("get_ui_tree"))
     }
 
