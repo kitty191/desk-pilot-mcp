@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use image::{DynamicImage, Rgba, RgbaImage};
@@ -110,6 +111,39 @@ pub struct CapturedImage {
     pub warning: Option<String>,
 }
 
+/// Raw accessibility tree snapshot returned by a platform backend before session ref allocation.
+#[derive(Debug, Clone)]
+pub struct RawUiTreeCapture {
+    pub app_name: String,
+    pub pid: u32,
+    pub bundle_id: Option<String>,
+    pub window_title: Option<String>,
+    pub window_bounds: Option<Rect>,
+    pub roots: Vec<RawUiNode>,
+    /// True when the backend's raw accessibility visit budget ran out before finishing traversal.
+    pub raw_truncated: bool,
+}
+
+/// Topmost accessibility element returned by a point hit-test when supported by the OS.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PointHitInfo {
+    pub pid: u32,
+    pub role: Option<String>,
+    pub subrole: Option<String>,
+    pub identifier: Option<String>,
+    pub title: Option<String>,
+    pub bounds: Option<Rect>,
+}
+
+/// Outcome of an optional platform accessibility point hit-test, distinguishing unsupported
+/// backends from a verified empty hit (`NoElement`) and an actual element hit (`Hit`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PointHitResult {
+    Unsupported,
+    NoElement,
+    Hit(PointHitInfo),
+}
+
 #[derive(Debug, Error)]
 #[allow(dead_code)]
 pub enum PlatformError {
@@ -131,6 +165,10 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn os_name(&self) -> &'static str;
 
     fn check_permissions(&self) -> PermissionStatus;
+
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     fn get_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
 
@@ -157,12 +195,44 @@ pub trait PlatformBackend: Send + Sync + 'static {
     /// Activates an already-running application by its OS process ID.
     fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError>;
 
+    /// Reads the raw accessibility tree for the frontmost (or specified) application.
+    fn read_raw_ui_tree(
+        &self,
+        app_name: Option<&str>,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError>;
+
+    /// Reads the raw accessibility tree of a specific process ID for live pre-dispatch verification.
+    fn read_raw_ui_tree_for_pid(
+        &self,
+        pid: u32,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError>;
+
+    /// Performs an optional accessibility point hit-test at global logical screen coordinates.
+    fn hit_test_point(&self, _point: Point) -> Result<PointHitResult, PlatformError> {
+        Ok(PointHitResult::Unsupported)
+    }
+
+    #[allow(dead_code)]
     fn read_ui_tree(
         &self,
         app_name: Option<&str>,
         max_depth: usize,
         max_nodes: usize,
-    ) -> Result<UiTreeSnapshot, PlatformError>;
+    ) -> Result<UiTreeSnapshot, PlatformError> {
+        let capture = self.read_raw_ui_tree(app_name, max_depth, max_nodes)?;
+        Ok(prune_ui_tree(
+            &capture.roots,
+            capture.app_name,
+            capture.pid,
+            capture.window_title,
+            max_depth,
+            max_nodes,
+        ))
+    }
 
     fn capture_screenshot(&self, target: ScreenshotTarget) -> Result<CapturedImage, PlatformError>;
 
@@ -180,11 +250,17 @@ pub trait PlatformBackend: Send + Sync + 'static {
 
     fn scroll(&self, x: f64, y: f64, delta_x: i32, delta_y: i32) -> Result<(), PlatformError>;
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError>;
+    /// Consume one character immediately before emitting its event. Never prefetch.
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError>;
 
     fn press_hotkey(&self, hotkey: &NormalizedHotkey) -> Result<(), PlatformError>;
 
+    /// None means an empty clipboard. Return an error for unrepresentable contents.
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError>;
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("clipboard clear".into()))
+    }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError>;
 
@@ -277,18 +353,92 @@ pub enum RecordedAction {
     ClipboardSet(String),
 }
 
-/// Deterministic in-memory mock backend for unit and integration testing across all OSes.
+/// Configurable behavior for [`MockBackend::focus_pid`] in unit tests.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub enum MockFocusPidBehavior {
+    #[default]
+    Normal,
+    FailPermissionDenied(String),
+    FailNotFound(String),
+    FailOsError(String),
+    /// Returns `Ok` from `focus_pid` while leaving the frontmost app set to the wrong identity.
+    LeaveFrontmost(AppIdentity),
+}
+
+/// Configurable platform error injected into [`MockBackend`] calls during tests.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub enum MockPlatformError {
+    PermissionDenied(String),
+    NotFound(String),
+    Unsupported(String),
+    OsError(String),
+}
+
+impl MockPlatformError {
+    fn into_platform_error(self) -> PlatformError {
+        match self {
+            Self::PermissionDenied(msg) => PlatformError::PermissionDenied(msg),
+            Self::NotFound(msg) => PlatformError::NotFound(msg),
+            Self::Unsupported(msg) => PlatformError::Unsupported(msg),
+            Self::OsError(msg) => PlatformError::OsError(msg),
+        }
+    }
+}
+
+/// Optional one-shot synchronization hooks for deterministic concurrency testing on [`MockBackend`].
+#[derive(Default)]
+#[allow(dead_code)]
+pub struct MockHooks {
+    pub on_clipboard_set: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_direct_input: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_character: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub clipboard_read_error: Option<MockPlatformError>,
+    pub clipboard_write_error: Option<MockPlatformError>,
+    pub hotkey_error: Option<MockPlatformError>,
+    pub input_error: Option<MockPlatformError>,
+    pub on_read_ui_tree: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_verify_ui_tree: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_mouse_click: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_focus_pid: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_frontmost_check: VecDeque<Box<dyn FnOnce() + Send>>,
+}
+
+impl std::fmt::Debug for MockHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MockHooks")
+            .field("on_read_ui_tree", &self.on_read_ui_tree.len())
+            .field("on_verify_ui_tree", &self.on_verify_ui_tree.len())
+            .field("on_mouse_click", &self.on_mouse_click.len())
+            .field("on_focus_pid", &self.on_focus_pid.len())
+            .field("on_frontmost_check", &self.on_frontmost_check.len())
+            .finish()
+    }
+}
+
+/// In-memory macOS fixture used by tests and the isolated `demo` command.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct MockBackend {
     pub displays: Mutex<Vec<DisplayInfo>>,
     pub cursor: Mutex<Point>,
+    pub cursor_error: Mutex<Option<String>>,
     pub frontmost_app: Mutex<Option<AppIdentity>>,
     pub frontmost_error: Mutex<Option<String>>,
+    pub known_apps: Mutex<Vec<AppIdentity>>,
+    pub focus_pid_behavior: Mutex<MockFocusPidBehavior>,
+    pub read_ui_tree_error: Mutex<Option<MockPlatformError>>,
+    pub verify_ui_tree_error: Mutex<Option<MockPlatformError>>,
+    pub raw_tree_truncated: Mutex<bool>,
+    pub point_hit: Mutex<Option<PointHitInfo>>,
+    pub point_hit_no_element: Mutex<bool>,
+    pub point_hit_error: Mutex<Option<MockPlatformError>>,
     pub windows: Mutex<Vec<WindowInfo>>,
     pub raw_ui_nodes: Mutex<Vec<RawUiNode>>,
     pub clipboard: Mutex<Option<String>>,
     pub actions: Mutex<Vec<RecordedAction>>,
+    pub hooks: Mutex<MockHooks>,
 }
 
 #[allow(dead_code)]
@@ -316,57 +466,125 @@ impl MockBackend {
         let raw_ui_nodes = vec![RawUiNode {
             role: "AXWindow".to_string(),
             subrole: None,
+            identifier: None,
             title: Some("Main Window".to_string()),
             value: None,
             description: None,
             bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
             enabled: true,
             visible: true,
+            modal: false,
             children: vec![
                 RawUiNode {
                     role: "AXButton".to_string(),
                     subrole: None,
+                    identifier: None,
                     title: Some("Submit".to_string()),
                     value: None,
                     description: None,
                     bounds: Rect::new(200.0, 300.0, 100.0, 40.0),
                     enabled: true,
                     visible: true,
+                    modal: false,
                     children: vec![],
                 },
                 RawUiNode {
                     role: "AXTextField".to_string(),
                     subrole: None,
+                    identifier: None,
                     title: Some("Search".to_string()),
                     value: Some("hello".to_string()),
                     description: None,
                     bounds: Rect::new(200.0, 220.0, 300.0, 32.0),
                     enabled: true,
                     visible: true,
+                    modal: false,
                     children: vec![],
                 },
             ],
         }];
 
+        let default_app = AppIdentity {
+            name: "DemoApp".to_string(),
+            pid: 4242,
+            bundle_name: Some("DemoApp".to_string()),
+            bundle_id: Some("com.example.demo".to_string()),
+        };
+
         Self {
             displays: Mutex::new(displays),
             cursor: Mutex::new(Point::new(500.0, 500.0)),
-            frontmost_app: Mutex::new(Some(AppIdentity {
-                name: "DemoApp".to_string(),
-                pid: 4242,
-                bundle_name: Some("DemoApp".to_string()),
-                bundle_id: Some("com.example.demo".to_string()),
-            })),
+            cursor_error: Mutex::new(None),
+            frontmost_app: Mutex::new(Some(default_app.clone())),
             frontmost_error: Mutex::new(None),
+            known_apps: Mutex::new(vec![default_app]),
+            focus_pid_behavior: Mutex::new(MockFocusPidBehavior::Normal),
+            read_ui_tree_error: Mutex::new(None),
+            verify_ui_tree_error: Mutex::new(None),
+            raw_tree_truncated: Mutex::new(false),
+            point_hit: Mutex::new(None),
+            point_hit_no_element: Mutex::new(false),
+            point_hit_error: Mutex::new(None),
             windows: Mutex::new(windows),
             raw_ui_nodes: Mutex::new(raw_ui_nodes),
             clipboard: Mutex::new(Some("original-clipboard".to_string())),
             actions: Mutex::new(Vec::new()),
+            hooks: Mutex::new(MockHooks::default()),
         }
     }
 
     pub fn recorded_actions(&self) -> Vec<RecordedAction> {
         self.actions.lock().unwrap().clone()
+    }
+
+    fn bring_pid_windows_to_front(&self, pid: u32) {
+        let mut windows = self.windows.lock().unwrap();
+        let mut front_marked = false;
+        let mut target_wins = Vec::new();
+        let mut other_wins = Vec::new();
+        for mut w in windows.drain(..) {
+            if w.pid == pid {
+                w.is_frontmost = !front_marked && !w.is_minimized && !w.is_stage_manager_thumbnail;
+                if w.is_frontmost {
+                    front_marked = true;
+                }
+                target_wins.push(w);
+            } else {
+                w.is_frontmost = false;
+                other_wins.push(w);
+            }
+        }
+        windows.extend(target_wins);
+        windows.extend(other_wins);
+    }
+
+    fn resolve_identity_for_pid(&self, pid: u32) -> Option<AppIdentity> {
+        if let Some(front) = self.frontmost_app.lock().unwrap().clone()
+            && front.pid == pid
+        {
+            return Some(front);
+        }
+        if let Some(known) = self
+            .known_apps
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|app| app.pid == pid)
+            .cloned()
+        {
+            return Some(known);
+        }
+        self.windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|w| w.pid == pid)
+            .map(|w| AppIdentity {
+                name: w.app_name.clone(),
+                pid: w.pid,
+                bundle_name: None,
+                bundle_id: None,
+            })
     }
 }
 
@@ -384,10 +602,13 @@ impl PlatformBackend for MockBackend {
     fn check_permissions(&self) -> PermissionStatus {
         PermissionStatus {
             os: "macos".to_string(),
-            accessibility_granted: true,
-            screen_recording_granted: true,
-            native_backend_available: true,
-            notes: vec!["Mock backend active".to_string()],
+            accessibility_granted: false,
+            screen_recording_granted: false,
+            native_backend_available: false,
+            notes: vec![
+                "Demo mode. All desktop data is synthetic. Host permissions were not queried."
+                    .to_string(),
+            ],
         }
     }
 
@@ -396,10 +617,17 @@ impl PlatformBackend for MockBackend {
     }
 
     fn get_cursor_position(&self) -> Result<Point, PlatformError> {
+        if let Some(message) = self.cursor_error.lock().unwrap().clone() {
+            return Err(PlatformError::OsError(message));
+        }
         Ok(*self.cursor.lock().unwrap())
     }
 
     fn get_frontmost_app(&self) -> Result<Option<AppIdentity>, PlatformError> {
+        let hook = self.hooks.lock().unwrap().on_frontmost_check.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         if let Some(message) = self.frontmost_error.lock().unwrap().clone() {
             return Err(PlatformError::OsError(message));
         }
@@ -419,60 +647,175 @@ impl PlatformBackend for MockBackend {
             app_name: app_name.to_string(),
             launch_if_closed,
         });
-        let identity = AppIdentity {
+        let matched = self
+            .known_apps
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|app| app.matches_query(app_name))
+            .cloned();
+        let identity = matched.unwrap_or_else(|| AppIdentity {
             name: app_name.to_string(),
             pid: 4242,
             bundle_name: Some(app_name.to_string()),
             bundle_id: None,
-        };
+        });
         *self.frontmost_app.lock().unwrap() = Some(identity.clone());
+        self.bring_pid_windows_to_front(identity.pid);
         Ok(identity)
     }
 
     fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
+        let hook = self.hooks.lock().unwrap().on_focus_pid.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         self.actions
             .lock()
             .unwrap()
             .push(RecordedAction::FocusPid(pid));
-        let name = self
-            .windows
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|w| w.pid == pid)
-            .map(|w| w.app_name.clone())
-            .unwrap_or_else(|| format!("App#{pid}"));
-        let identity = AppIdentity {
-            name,
-            pid,
-            bundle_name: None,
-            bundle_id: None,
-        };
-        *self.frontmost_app.lock().unwrap() = Some(identity.clone());
-        Ok(identity)
+        let behavior = self.focus_pid_behavior.lock().unwrap().clone();
+        match behavior {
+            MockFocusPidBehavior::Normal => {
+                let identity = self.resolve_identity_for_pid(pid).unwrap_or(AppIdentity {
+                    name: format!("App#{pid}"),
+                    pid,
+                    bundle_name: None,
+                    bundle_id: None,
+                });
+                *self.frontmost_app.lock().unwrap() = Some(identity.clone());
+                self.bring_pid_windows_to_front(pid);
+                Ok(identity)
+            }
+            MockFocusPidBehavior::FailPermissionDenied(msg) => {
+                Err(PlatformError::PermissionDenied(msg))
+            }
+            MockFocusPidBehavior::FailNotFound(msg) => Err(PlatformError::NotFound(msg)),
+            MockFocusPidBehavior::FailOsError(msg) => Err(PlatformError::OsError(msg)),
+            MockFocusPidBehavior::LeaveFrontmost(wrong) => {
+                *self.frontmost_app.lock().unwrap() = Some(wrong);
+                Ok(self.resolve_identity_for_pid(pid).unwrap_or(AppIdentity {
+                    name: format!("App#{pid}"),
+                    pid,
+                    bundle_name: None,
+                    bundle_id: None,
+                }))
+            }
+        }
     }
 
-    fn read_ui_tree(
+    fn read_raw_ui_tree(
         &self,
         app_name: Option<&str>,
-        max_depth: usize,
-        max_nodes: usize,
-    ) -> Result<UiTreeSnapshot, PlatformError> {
+        _max_depth: usize,
+        _max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError> {
+        let hook = self.hooks.lock().unwrap().on_read_ui_tree.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
+        if let Some(err) = self.read_ui_tree_error.lock().unwrap().clone() {
+            return Err(err.into_platform_error());
+        }
         let active = self.frontmost_app.lock().unwrap().clone();
-        let resolved_name = app_name
-            .map(str::to_string)
-            .or_else(|| active.as_ref().map(|a| a.name.clone()))
-            .unwrap_or_else(|| "DemoApp".to_string());
-        let pid = active.map(|a| a.pid).unwrap_or(4242);
+        let target = if let Some(name) = app_name {
+            if let Some(front) = active.as_ref().filter(|app| app.matches_query(name)) {
+                front.clone()
+            } else if let Some(known) = self
+                .known_apps
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|app| app.matches_query(name))
+                .cloned()
+            {
+                known
+            } else {
+                return Err(PlatformError::NotFound(format!(
+                    "No demo application matched '{name}'"
+                )));
+            }
+        } else {
+            active.unwrap_or_else(|| AppIdentity {
+                name: "DemoApp".to_string(),
+                pid: 4242,
+                bundle_name: Some("DemoApp".to_string()),
+                bundle_id: Some("com.example.demo".to_string()),
+            })
+        };
         let nodes = self.raw_ui_nodes.lock().unwrap().clone();
-        Ok(prune_ui_tree(
-            &nodes,
-            resolved_name,
-            pid,
-            Some("Main Window".to_string()),
-            max_depth,
-            max_nodes,
-        ))
+        let window_title = nodes
+            .first()
+            .and_then(|r| r.title.clone())
+            .or_else(|| Some("Main Window".to_string()));
+        let window_bounds = nodes
+            .first()
+            .filter(|r| !r.bounds.is_empty())
+            .map(|r| r.bounds);
+        Ok(RawUiTreeCapture {
+            app_name: app_name.map(str::to_string).unwrap_or(target.name),
+            pid: target.pid,
+            bundle_id: target.bundle_id,
+            window_title,
+            window_bounds,
+            roots: nodes,
+            raw_truncated: *self.raw_tree_truncated.lock().unwrap(),
+        })
+    }
+
+    fn read_raw_ui_tree_for_pid(
+        &self,
+        pid: u32,
+        _max_depth: usize,
+        _max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError> {
+        let hook = self.hooks.lock().unwrap().on_verify_ui_tree.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
+        if let Some(err) = self
+            .verify_ui_tree_error
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| self.read_ui_tree_error.lock().unwrap().clone())
+        {
+            return Err(err.into_platform_error());
+        }
+        let target = self.resolve_identity_for_pid(pid).ok_or_else(|| {
+            PlatformError::NotFound(format!("No running demo application with pid {pid}"))
+        })?;
+        let nodes = self.raw_ui_nodes.lock().unwrap().clone();
+        let window_title = nodes
+            .first()
+            .and_then(|r| r.title.clone())
+            .or_else(|| Some("Main Window".to_string()));
+        let window_bounds = nodes
+            .first()
+            .filter(|r| !r.bounds.is_empty())
+            .map(|r| r.bounds);
+        Ok(RawUiTreeCapture {
+            app_name: target.name,
+            pid: target.pid,
+            bundle_id: target.bundle_id,
+            window_title,
+            window_bounds,
+            roots: nodes,
+            raw_truncated: *self.raw_tree_truncated.lock().unwrap(),
+        })
+    }
+
+    fn hit_test_point(&self, _point: Point) -> Result<PointHitResult, PlatformError> {
+        if let Some(err) = self.point_hit_error.lock().unwrap().clone() {
+            return Err(err.into_platform_error());
+        }
+        if *self.point_hit_no_element.lock().unwrap() {
+            return Ok(PointHitResult::NoElement);
+        }
+        match self.point_hit.lock().unwrap().clone() {
+            Some(info) => Ok(PointHitResult::Hit(info)),
+            None => Ok(PointHitResult::Unsupported),
+        }
     }
 
     fn capture_screenshot(&self, target: ScreenshotTarget) -> Result<CapturedImage, PlatformError> {
@@ -509,16 +852,38 @@ impl PlatformBackend for MockBackend {
                 )
             }
         };
-        let phys_w = ((lw * scale).round() as u32).clamp(1, 320);
-        let phys_h = ((lh * scale).round() as u32).clamp(1, 240);
-        let img = RgbaImage::from_pixel(phys_w, phys_h, Rgba([32, 64, 128, 255]));
+        // Bound the fixture even for oversized region requests. Draw the controls
+        // at their AX coordinates so clients can compare image and tree results.
+        let density = scale.min(756.0 / lw).min(491.0 / lh);
+        let phys_w = ((lw * density).round() as u32).max(1);
+        let phys_h = ((lh * density).round() as u32).max(1);
+        let mut img = RgbaImage::from_pixel(phys_w, phys_h, Rgba([32, 64, 128, 255]));
+        for root in self.raw_ui_nodes.lock().unwrap().iter() {
+            for node in &root.children {
+                let color = if node.role == "AXButton" {
+                    Rgba([255, 176, 32, 255])
+                } else {
+                    Rgba([255, 255, 255, 255])
+                };
+                let x =
+                    |v: f64| (((v - origin.x) / lw * f64::from(phys_w)).round() as u32).min(phys_w);
+                let y =
+                    |v: f64| (((v - origin.y) / lh * f64::from(phys_h)).round() as u32).min(phys_h);
+                let b = node.bounds;
+                for row in y(b.y)..y(b.y + b.height) {
+                    for col in x(b.x)..x(b.x + b.width) {
+                        img.put_pixel(col, row, color);
+                    }
+                }
+            }
+        }
         Ok(CapturedImage {
             image: DynamicImage::ImageRgba8(img),
             origin,
             logical_width: lw,
             logical_height: lh,
             scale_factor: scale,
-            warning: None,
+            warning: Some("Demo mode. Synthetic image of DemoApp.".to_string()),
         })
     }
 
@@ -538,6 +903,10 @@ impl PlatformBackend for MockBackend {
         button: MouseButton,
         clicks: u32,
     ) -> Result<(), PlatformError> {
+        let hook = self.hooks.lock().unwrap().on_mouse_click.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         *self.cursor.lock().unwrap() = Point::new(x, y);
         self.actions
             .lock()
@@ -571,15 +940,45 @@ impl PlatformBackend for MockBackend {
         Ok(())
     }
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError> {
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError> {
+        let mut text = String::new();
+        for ch in chars {
+            text.push(ch);
+            let hook = self.hooks.lock().unwrap().on_character.pop_front();
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        let hook = self.hooks.lock().unwrap().on_direct_input.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         self.actions
             .lock()
             .unwrap()
-            .push(RecordedAction::TypeTextDirect(text.to_string()));
+            .push(RecordedAction::TypeTextDirect(text));
+        Ok(())
+    }
+
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().input_error.take() {
+            return Err(err.into_platform_error());
+        }
+        Ok(())
+    }
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        *self.clipboard.lock().unwrap() = None;
         Ok(())
     }
 
     fn press_hotkey(&self, hotkey: &NormalizedHotkey) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().hotkey_error.take() {
+            return Err(err.into_platform_error());
+        }
         self.actions
             .lock()
             .unwrap()
@@ -588,15 +987,25 @@ impl PlatformBackend for MockBackend {
     }
 
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().clipboard_read_error.take() {
+            return Err(err.into_platform_error());
+        }
         Ok(self.clipboard.lock().unwrap().clone())
     }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().clipboard_write_error.take() {
+            return Err(err.into_platform_error());
+        }
         *self.clipboard.lock().unwrap() = Some(text.to_string());
         self.actions
             .lock()
             .unwrap()
             .push(RecordedAction::ClipboardSet(text.to_string()));
+        let hook = self.hooks.lock().unwrap().on_clipboard_set.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         Ok(())
     }
 }

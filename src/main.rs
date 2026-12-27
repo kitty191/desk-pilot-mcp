@@ -6,6 +6,7 @@ mod server;
 mod ui_tree;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use rmcp::ServiceExt;
@@ -13,7 +14,7 @@ use serde_json::json;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{DEFAULT_MAX_IMAGE_WIDTH, ServerConfig};
-use crate::platform::default_backend;
+use crate::platform::{MockBackend, PlatformBackend, default_backend};
 use crate::server::DeskPilotServer;
 
 /// High-performance, zero-external-runtime-dependency Rust Computer Use MCP Server.
@@ -21,7 +22,7 @@ use crate::server::DeskPilotServer;
 #[command(
     name = "desk-pilot-mcp",
     version,
-    about = "Native Computer Use MCP Server (macOS Accessibility + Retina screenshots + CJK lossless input)"
+    about = "Native Computer Use MCP Server (macOS Accessibility + Retina screenshots + CJK/Unicode input)"
 )]
 struct Cli {
     #[command(flatten)]
@@ -35,6 +36,8 @@ struct Cli {
 enum Commands {
     /// Start the MCP server over stdio (default when no subcommand is given).
     Serve(ServeArgs),
+    /// Test MCP clients on an in-memory desktop with synthetic images and dry-run input.
+    Demo,
     /// Inspect OS permissions, displays, Retina scaling, and host readiness.
     Doctor(DoctorArgs),
     /// Print the binary version and exit.
@@ -44,7 +47,7 @@ enum Commands {
 #[derive(Debug, Args, Clone)]
 struct ServeArgs {
     /// Intercept all mutating mouse/keyboard/focus actions and return planned JSON instead.
-    #[arg(long)]
+    #[arg(long, global = true)]
     dry_run: bool,
 
     /// Maximum screenshot output width in pixels (default: 1280).
@@ -93,10 +96,8 @@ fn init_stderr_tracing() {
         .try_init();
 }
 
-async fn run_serve(args: ServeArgs) -> ExitCode {
+async fn run_serve(config: ServerConfig, backend: Arc<dyn PlatformBackend>) -> ExitCode {
     init_stderr_tracing();
-    let config: ServerConfig = args.into();
-    let backend = default_backend();
     let service = DeskPilotServer::new(config, backend);
 
     tracing::info!(
@@ -262,12 +263,32 @@ fn run_doctor(args: DoctorArgs) -> ExitCode {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::Serve(args)) => run_serve(args).await,
-        None => run_serve(cli.serve_args).await,
+        Some(Commands::Serve(args)) => run_serve(args.into(), default_backend()).await,
+        None => run_serve(cli.serve_args.into(), default_backend()).await,
+        Some(Commands::Demo) => {
+            let config = ServerConfig {
+                dry_run: true,
+                ..cli.serve_args.into()
+            };
+            run_serve(config, Arc::new(MockBackend::new())).await
+        }
         Some(Commands::Doctor(args)) => run_doctor(args),
         Some(Commands::Version) => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clients_can_place_dry_run_on_either_side_of_serve() {
+        for args in [["--dry-run", "serve"], ["serve", "--dry-run"]] {
+            let cli = Cli::parse_from(std::iter::once("desk-pilot-mcp").chain(args));
+            assert!(matches!(cli.command, Some(Commands::Serve(args)) if args.dry_run));
         }
     }
 }

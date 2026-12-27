@@ -110,6 +110,19 @@ pub struct DisplayInfo {
 }
 
 impl DisplayInfo {
+    /// Shared headless dry-run geometry on all platforms.
+    pub fn virtual_display() -> Self {
+        Self {
+            id: 1,
+            x: 0.0,
+            y: 0.0,
+            logical_width: 1920.0,
+            logical_height: 1080.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        }
+    }
+
     pub fn bounds(&self) -> Rect {
         Rect::new(self.x, self.y, self.logical_width, self.logical_height)
     }

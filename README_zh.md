@@ -7,9 +7,9 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-rmcp%203.x-green.svg)](https://modelcontextprotocol.io/)
 
-高性能、零外部运行依赖的 **Rust Computer Use MCP Server**，原生支持 macOS 无障碍 UI 树、Retina 逻辑坐标对齐、中文/Unicode 无损输入以及确定性安全护栏。
+高性能、零外部运行依赖的 **Rust Computer Use MCP Server**，原生支持 macOS 无障碍 UI 树、Retina 逻辑坐标对齐、可靠的中文/Unicode 输入以及确定性安全护栏。
 
-单文件原生二进制，严格遵守 MCP 协议与 `stdio` 零污染铁律，可在 **CC Switch**、**Antigravity**、**Claude Code**、**Codex**、**DeepSeek Harness** 中一键连通变绿。
+提供面向 **CC Switch**、**Antigravity**、**Claude Code**、**Codex** 和 **DeepSeek Harness** 的 `stdio` MCP 配置示例。各客户端的端到端验证状态见[兼容性矩阵](./docs/client-compatibility.md)，跨客户端返回值和错误恢复契约见[工具契约](./docs/tool-contract.md)。
 
 ---
 
@@ -18,8 +18,8 @@
 | 市面工具常见痛点 | `desk-pilot-mcp` 的工程解法 |
 | :--- | :--- |
 | **Retina 2x 屏幕点偏** | 所有对外坐标统一采用操作系统 **1x 逻辑点（Logical Points）**。`take_screenshot` 按 `--max-image-width`（默认 `1280px`）等比缩放并压缩为 JPEG/PNG，同时附带精确逻辑分辨率与缩放比元数据，严禁模型盲猜 2x 倍率。 |
-| **纯看图猜像素慢且误差大** | **双引擎驱动**：`get_ui_tree` 原生遍历 macOS `AXUIElement` 控件树，自动过滤纯布局容器与不可见/零尺寸元素，分配短期引用 `@e1`、`@e2`…；模型直接调用 `click_ref("@e5")` 精准点击控件中心，速度提升 10 倍且零误差。 |
-| **中文 / 表情 / 多行输入乱码** | `type_text`（默认 `mode: "auto"`）对纯单行 ASCII 直接键入；一旦检测到中文/CJK/Emoji/多行文本，自动走无损剪贴板流：**备份原剪贴板 → 写入文本 → 等待 30ms → `Cmd+V` → 等待 80ms → 还原原剪贴板**。 |
+| **纯看图猜像素慢且误差大** | **双引擎驱动**：`get_ui_tree` 原生遍历 macOS `AXUIElement` 控件树，自动过滤纯布局容器与不可见/零尺寸元素，返回不透明 `snapshot_id` 与会话单调递增引用（`@e1`、`@e2`…）；`click_ref` 支持 `ref_id` 与可选 `snapshot_id`，真实点击前实时复核应用、窗口、目标唯一身份、启用状态、可见性与坐标边界，拒绝过期或已移动目标而非盲点旧位置。 |
+| **中文 / 表情 / 多行输入乱码** | `type_text`（默认 `mode: "auto"`）对纯单行 ASCII 直接键入；一旦检测到中文/CJK/Emoji/多行文本，自动走剪贴板流：**备份原剪贴板 → 写入文本 → 等待 30ms → `Cmd+V` → 等待 80ms → 尽力还原原剪贴板**。 |
 | **自动化失控与隐私泄露风险** | **确定性安全护栏**：默认禁止在 `Keychain Access`（钥匙串访问）、`1Password`、`Bitwarden`、`Passwords`（密码）处于前台时执行键鼠写操作；内置**左上角 `(0..5, 0..5)` 物理急停**、屏幕边界拦截、动作冷却限流与 `--dry-run` 演练模式。 |
 | **客户端测连通性一直红灯** | **Stdio 零污染铁律**：运行期间 `stdout` 严禁输出任何非 JSON-RPC 字节，全部日志强制写入 `stderr`（支持 `RUST_LOG`，默认 `warn`），完整支持 `initialize` → `notifications/initialized` → `ping` → `tools/list` → `tools/call`。 |
 | **Python / Node 运行环境繁琐** | 编译为单一原生 Rust 二进制文件，毫秒级启动，无需安装 Python、Node.js、uv 或 Electron 依赖。 |
@@ -52,7 +52,7 @@
 |        |    无障碍 UI 树引擎    |       |    视觉与键鼠输入引擎  |        |
 |        |  - AXUIElement 遍历   |       |  - Retina 1x 逻辑坐标 |        |
 |        |  - 深度/节点数裁剪    |       |  - 自适应 JPEG/PNG    |        |
-|        |  - @e1..@eN Ref 缓存  |       |  - 中文无损剪贴板粘贴 |        |
+|        |  - @eN/snapshot_id   |       |  - 中文无损剪贴板粘贴 |        |
 |        +-----------+-----------+       +-----------+-----------+        |
 |                    +---------------+---------------+                    |
 |                                    v                                    |
@@ -112,6 +112,7 @@ desk-pilot-mcp [OPTIONS] [COMMAND]
 
 子命令：
   serve     启动 stdio MCP 服务（省略子命令时的默认行为）
+  demo      使用内存模拟桌面验证 MCP 工具和图片传输，不读取或控制真实桌面
   doctor    检测系统权限、显示器分辨率、Retina 缩放比例与就绪状态
   version   打印版本号并退出
 
@@ -132,19 +133,21 @@ serve 选项：
 | `get_system_info` | 只读 | *(无)* | 返回操作系统、所有显示器列表（ID、逻辑宽高、Retina 缩放比、是否主屏）、当前鼠标坐标、前台应用及权限状态。 |
 | `list_windows` | 只读 | *(无)* | 列出当前可见窗口（`window_id`、`app_name`、`pid`、`title`、`bounds`、`is_minimized`、`is_frontmost`）。 |
 | `focus_app` | 操作 | `app_name`、`launch_if_closed?` | 切换前台焦点到指定应用，可选在未运行时启动它。 |
-| `get_ui_tree` | 只读 | `app_name?`、`max_depth?`(8)、`max_nodes?`(150) | 通过无障碍接口遍历当前/指定应用可交互控件，过滤纯容器与不可见元素并缓存 `@e1..@eN` 引用表。 |
-| `click_ref` | 操作 | `ref_id`、`button?`(`left`/`right`)、`clicks?`(`1`/`2`) | 直接按上次 `get_ui_tree` 缓存的控件中心坐标精准点击，并返回实际点击的逻辑坐标。 |
+| `get_ui_tree` | 只读 | `app_name?`、`max_depth?`(8)、`max_nodes?`(150) | 通过无障碍接口遍历当前/指定应用可交互控件，过滤纯容器与不可见元素，返回不透明 `snapshot_id` 与会话单调递增的 `@eN` 引用（不再固定从 `@e1` 开始）。 |
+| `click_ref` | 操作 | `ref_id`、`snapshot_id?`、`button?`(`left`/`right`)、`clicks?`(`1`/`2`) | 按最新 `get_ui_tree` 快照的 `@eN`（及可选 `snapshot_id`）点击目标；真实点击前实时复核应用、窗口、身份、启用状态、可见性与边界，兼容省略 `snapshot_id` 的旧客户端。引用生命周期与错误码（`snapshot_mismatch`、`target_changed`、`element_disabled`）详见[工具契约](./docs/tool-contract.md)。 |
 | `take_screenshot` | 只读 | `app_name?`、`region?`(`{x,y,w,h}`)、`max_width?`、`format?`(`jpeg`/`png`) | 截取主屏、指定区域或应用主窗口，返回 MCP 原生图片块 + 逻辑坐标元数据。 |
 | `mouse_action` | 操作 | `action`(`move`/`click`/`double_click`/`right_click`/`drag`)、`x`、`y`、`end_x?`、`end_y?` | 使用 1x 逻辑屏幕坐标执行移动、单击、双击、右键、拖拽，执行前自动做越界与安全检查。 |
 | `scroll` | 操作 | `x`、`y`、`delta_x`、`delta_y` | 先移动光标至逻辑坐标 `(x, y)`，再按像素增量平滑滚动。 |
-| `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?`、`app_name?` | 支持中英文/Emoji/多行文本输入（可选先锁定目标应用前台，防宿主抢焦点）；`auto` 模式下中文与多行自动走无损剪贴板粘贴并还原原剪贴板内容。 |
-| `press_hotkey` | 操作 | `keys: string[]`、`app_name?` | 触发组合键（如 `["cmd", "shift", "4"]`），可选先锁定目标应用前台；自动规范化修饰键别名（`command`/`meta`/`super` → `cmd`、`option` → `alt`、`control` → `ctrl`）并拦截非法按键。 |
+| `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?`、`app_name?` | 支持中英文/Emoji/多行文本输入（可选先尝试将目标应用置于前台）；`auto` 模式下中文与多行自动走剪贴板粘贴，并返回剪贴板是否恢复。 |
+| `press_hotkey` | 操作 | `keys: string[]`、`app_name?` | 触发组合键（如 `["cmd", "shift", "4"]`），可选先尝试将目标应用置于前台；自动规范化修饰键别名（`command`/`meta`/`super` → `cmd`、`option` → `alt`、`control` → `ctrl`）并拦截非法按键。 |
 
 ---
 
 ## 各大客户端接入配置指南
 
 请将下方配置中的 `/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp` 替换为你本机编译后的真实绝对路径。
+
+**首次测试** 建议用独立服务名和 `["demo"]` 替换以下示例的 `["serve"]`。演示模式使用静态模拟桌面，所有输入只返回计划。普通 `serve --dry-run` 仍可读取真实窗口、UI 树与截图。详见[隔离测试](./docs/client-compatibility.md)。
 
 ### CC Switch
 
@@ -207,20 +210,17 @@ command = "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp"
 args = ["serve"]
 ```
 
-### DeepSeek Harness / 安全演练模式（`--dry-run`）
+### DeepSeek Harness
 
-若希望先在不触发任何真实键鼠事件的情况下验证模型调用流程，只需加上 `--dry-run`：
+若已通过 npm 安装 DSH，可直接运行[隔离测试](./docs/client-compatibility.md)，复用已有的 MCP 客户端包，无需修改 profile。
 
-```json
-{
-  "mcpServers": {
-    "desk-pilot": {
-      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
-      "args": ["serve", "--dry-run"]
-    }
-  }
-}
+如需在 DSH 中试用，请复制 [Cordis patch](./examples/dsh.cordis.patch.yml) 到临时目录，将 `command` 换成本项目新编译的可执行文件绝对路径。确认所选 profile 提供 [DSH MCP 客户端](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)，并确保示例中的服务名与已有配置不冲突。
+
+```sh
+dsh web --patch /absolute/path/to/copied.cordis.patch.yml
 ```
+
+该命令会启动 web profile，可能刷新 DSH 生成的配置。下次启动省略 `--patch` 即可。示例的 `mcp__desk_pilot_demo__` 工具只访问模拟桌面。
 
 ---
 

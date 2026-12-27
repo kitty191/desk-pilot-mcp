@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const DEADLINE: Duration = Duration::from_secs(10);
 
 use serde_json::{Value, json};
 
@@ -20,7 +24,7 @@ const EXPECTED_TOOLS: [&str; 10] = [
 struct McpProcess {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Receiver<std::io::Result<String>>,
     raw_stdout_lines: Vec<String>,
 }
 
@@ -33,12 +37,21 @@ impl McpProcess {
             .env("RUST_LOG", "debug")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            // A client that leaves the log pipe unread can deadlock on large replies.
+            .stderr(Stdio::null())
             .spawn()
             .expect("failed to spawn desk-pilot-mcp binary");
 
         let stdin = child.stdin.take().expect("child stdin piped");
-        let stdout = BufReader::new(child.stdout.take().expect("child stdout piped"));
+        let reader = BufReader::new(child.stdout.take().expect("child stdout piped"));
+        let (tx, stdout) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in reader.lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
 
         Self {
             child,
@@ -56,13 +69,11 @@ impl McpProcess {
     }
 
     fn read_response(&mut self) -> Value {
-        let mut line = String::new();
-        let bytes = self
+        let trimmed = self
             .stdout
-            .read_line(&mut line)
-            .expect("read JSON-RPC response line from stdout");
-        assert!(bytes > 0, "unexpected EOF on server stdout");
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+            .recv_timeout(DEADLINE)
+            .expect("MCP response timed out or disconnected")
+            .expect("read MCP response");
         self.raw_stdout_lines.push(trimmed.clone());
 
         let parsed: Value = serde_json::from_str(&trimmed)
@@ -79,9 +90,19 @@ impl McpProcess {
         drop(self.stdin.take());
 
         // Drain any remaining lines until EOF and ensure zero non-JSON-RPC noise exists.
-        let mut trailing = String::new();
-        while self.stdout.read_line(&mut trailing).unwrap_or(0) > 0 {
-            let trimmed = trailing.trim_end_matches(['\r', '\n']);
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let trailing = match self
+                .stdout
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) => line.expect("read trailing output"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("server stdout remained open after EOF")
+                }
+            };
+            let trimmed = trailing.as_str();
             if !trimmed.is_empty() {
                 let parsed: Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
                     panic!(
@@ -94,10 +115,15 @@ impl McpProcess {
                     "trailing stdout line was not JSON-RPC 2.0: {trimmed}"
                 );
             }
-            trailing.clear();
         }
 
-        let status = self.child.wait().expect("wait for child exit");
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "server remained alive after EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(
             status.success(),
             "desk-pilot-mcp exited abnormally after stdin EOF: {status}"
@@ -106,6 +132,54 @@ impl McpProcess {
             !self.raw_stdout_lines.is_empty(),
             "expected at least one JSON-RPC response on stdout"
         );
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn stdio_disconnect_in_flight_then_restart() {
+    let mut previous = None;
+    for round in 0..6 {
+        let mut proc = McpProcess::spawn(&["demo"]);
+        initialize_handshake(&mut proc);
+        proc.call_error_code(2, "click_ref", json!({"ref_id":"@e1"}), "no_snapshot");
+        let tree = proc.call_json(3, "get_ui_tree", json!({}));
+        if let Some(old) = previous {
+            proc.call_error_code(
+                4,
+                "click_ref",
+                json!({"ref_id":tree["elements"][0]["ref_id"],"snapshot_id":old}),
+                "snapshot_mismatch",
+            );
+        }
+        previous = Some(tree["snapshot_id"].clone());
+        for id in 5..21 {
+            proc.send(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                    "name":"type_text","arguments":{"text":"测".repeat(id)}
+                }}),
+            );
+        }
+        if round % 2 == 0 {
+            let mut pending: BTreeSet<usize> = (5..21).collect();
+            while !pending.is_empty() {
+                let reply = proc.read_response();
+                let id = reply["id"].as_u64().unwrap() as usize;
+                assert!(pending.remove(&id));
+                let result = &reply["result"]["structuredContent"];
+                assert_eq!(result["char_count"], id);
+                assert_eq!(result["dry_run"], true);
+            }
+        }
+        proc.shutdown_and_verify_clean_stdout();
     }
 }
 
@@ -150,27 +224,7 @@ fn initialize_handshake(proc: &mut McpProcess) {
     }));
 }
 
-#[test]
-fn stdio_mcp_full_lifecycle_dry_run() {
-    let mut proc = McpProcess::spawn(&["serve", "--dry-run", "--disable-failsafe"]);
-
-    // 1 & 2. initialize + notifications/initialized
-    initialize_handshake(&mut proc);
-
-    // 3. ping heartbeat -> empty object result
-    proc.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "ping"
-    }));
-    let ping_resp = proc.read_response();
-    assert_eq!(ping_resp["id"], json!(2));
-    assert!(
-        ping_resp.get("error").is_none(),
-        "ping returned error: {ping_resp}"
-    );
-    assert_eq!(ping_resp["result"], json!({}));
-
+fn verify_tools(proc: &mut McpProcess) {
     // 4. tools/list -> all 10 tools with valid JSON Schema inputSchema
     proc.send(&json!({
         "jsonrpc": "2.0",
@@ -200,9 +254,46 @@ fn stdio_mcp_full_lifecycle_dry_run() {
             Some("object"),
             "tool '{name}' inputSchema.type must be 'object': {schema:?}"
         );
+        assert!(
+            tool["annotations"]["readOnlyHint"].is_boolean(),
+            "tool '{name}' must expose readOnlyHint"
+        );
+        assert!(
+            tool["description"].as_str().is_some_and(|d| d.len() > 20),
+            "tool '{name}' needs an actionable description"
+        );
+        assert_eq!(
+            schema.get("additionalProperties").and_then(Value::as_bool),
+            Some(false),
+            "tool '{name}' must reject unknown object fields"
+        );
     }
     let expected_names: BTreeSet<&str> = EXPECTED_TOOLS.into_iter().collect();
     assert_eq!(actual_names, expected_names);
+}
+
+#[test]
+fn stdio_mcp_full_lifecycle_dry_run() {
+    let mut proc = McpProcess::spawn(&["serve", "--dry-run", "--disable-failsafe"]);
+
+    // 1 & 2. initialize + notifications/initialized
+    initialize_handshake(&mut proc);
+
+    // 3. ping heartbeat -> empty object result
+    proc.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ping"
+    }));
+    let ping_resp = proc.read_response();
+    assert_eq!(ping_resp["id"], json!(2));
+    assert!(
+        ping_resp.get("error").is_none(),
+        "ping returned error: {ping_resp}"
+    );
+    assert_eq!(ping_resp["result"], json!({}));
+
+    verify_tools(&mut proc);
 
     // 5a. tools/call -> mouse_action in dry-run mode
     proc.send(&json!({
@@ -347,4 +438,298 @@ fn stdio_default_subcommand_and_tool_level_errors() {
     assert_eq!(no_ref["result"]["isError"], json!(true));
 
     proc.shutdown_and_verify_clean_stdout();
+}
+
+impl McpProcess {
+    fn call(&mut self, id: u32, name: &str, arguments: Value, expect_error: bool) -> Value {
+        self.send(&json!({
+            "jsonrpc":"2.0", "id":id, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}
+        }));
+        let mut response = self.read_response();
+        assert_eq!(response["id"], id);
+        assert_eq!(
+            response["result"]["isError"], expect_error,
+            "{name}: {response}"
+        );
+        let content = response["result"]["content"].take();
+        let text = content
+            .as_array()
+            .and_then(|blocks| blocks.iter().rev().find(|block| block["type"] == "text"))
+            .and_then(|block| block["text"].as_str())
+            .expect("every tool result must include a JSON text block");
+        let structured = response["result"]["structuredContent"].clone();
+        let parsed_text: Value = serde_json::from_str(text).expect("JSON text block payload");
+        assert_eq!(
+            structured, parsed_text,
+            "structuredContent must match the JSON text block for {name}"
+        );
+        content
+    }
+
+    fn call_json(&mut self, id: u32, name: &str, arguments: Value) -> Value {
+        let content = self.call(id, name, arguments, false);
+        serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    fn call_error_code(&mut self, id: u32, name: &str, arguments: Value, code: &str) {
+        let content = self.call(id, name, arguments, true);
+        let payload: Value = serde_json::from_str(
+            content
+                .as_array()
+                .and_then(|blocks| blocks.iter().rev().find(|block| block["type"] == "text"))
+                .and_then(|block| block["text"].as_str())
+                .expect("error must include a JSON text block"),
+        )
+        .expect("error text must be JSON");
+        assert_eq!(
+            payload["code"], code,
+            "unexpected tool error payload: {payload}"
+        );
+        assert!(payload["message"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(payload["next_step"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+}
+
+#[test]
+fn stdio_demo_client_smoke() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    // A fresh process must not inherit the last process's UI refs.
+    for _ in 0..2 {
+        let mut proc = McpProcess::spawn(&["demo"]);
+        initialize_handshake(&mut proc);
+        verify_tools(&mut proc);
+        let info = proc.call_json(4, "get_system_info", json!({}));
+        assert_eq!(info["dry_run"], true);
+        assert_eq!(info["permissions"]["native_backend_available"], false);
+        assert_eq!(info["frontmost_app"]["name"], "DemoApp");
+        let err = proc.call(5, "click_ref", json!({"ref_id":"@e1"}), true);
+        assert!(err[0]["text"].as_str().unwrap().contains("get_ui_tree"));
+
+        let windows = proc.call_json(6, "list_windows", json!({}));
+        let tree = proc.call_json(7, "get_ui_tree", json!({"app_name":"DemoApp"}));
+        assert_eq!(tree["pid"], windows["windows"][0]["pid"]);
+        let button = &tree["elements"][0];
+        assert_eq!(button["title"], "Submit");
+        let click = proc.call_json(8, "click_ref", json!({"ref_id":button["ref_id"]}));
+        assert_eq!(click["dry_run"], true);
+        assert_eq!(click["clicked_at"], button["center"]);
+        assert_eq!(click["clicked_at"], json!({"x":250.0,"y":320.0}));
+
+        let text = proc.call_json(9, "type_text", json!({"text":"中文🚀"}));
+        assert_eq!(text["dry_run"], true);
+        assert_eq!(text["effective_mode"], "clipboard");
+        for (id, name, args) in [
+            (
+                10,
+                "mouse_action",
+                json!({"action":"click","x":250,"y":320}),
+            ),
+            (
+                11,
+                "scroll",
+                json!({"x":250,"y":320,"delta_x":0,"delta_y":-40}),
+            ),
+            (12, "press_hotkey", json!({"keys":["command","a"]})),
+            (13, "focus_app", json!({"app_name":"DemoApp"})),
+        ] {
+            assert_eq!(proc.call_json(id, name, args)["dry_run"], true);
+        }
+        for (id, format) in [(14, "png"), (15, "jpeg")] {
+            let blocks = proc.call(
+                id,
+                "take_screenshot",
+                json!({
+                    "region":{"x":180,"y":200,"w":300,"h":160}, "format":format, "max_width":300
+                }),
+                false,
+            );
+            assert_eq!(blocks[0]["type"], "image");
+            assert_eq!(blocks[0]["mimeType"], format!("image/{format}"));
+            let data = STANDARD
+                .decode(blocks[0]["data"].as_str().unwrap())
+                .unwrap();
+            let img = image::load_from_memory(&data).unwrap().to_rgb8();
+            let meta: Value = serde_json::from_str(blocks[1]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(img.dimensions(), (300, 160));
+            assert_eq!(meta["effective_scale"], 1.0);
+            assert!(meta["warning"].as_str().unwrap().contains("Demo"));
+            // Button center (250, 320) relative to the requested origin (180, 200).
+            assert!(img.get_pixel(70, 120)[0] > 220);
+            assert!(img.get_pixel(0, 0)[0] < 60);
+        }
+        assert_eq!(proc.call_json(16, "get_system_info", json!({})), info);
+        proc.shutdown_and_verify_clean_stdout();
+    }
+}
+
+#[test]
+fn stdio_demo_contract_errors_are_actionable_and_recoverable() {
+    let mut proc = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut proc);
+    verify_tools(&mut proc);
+
+    proc.call_error_code(4, "click_ref", json!({"ref_id": "@e1"}), "no_snapshot");
+    proc.call_json(5, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    proc.call_error_code(6, "click_ref", json!({"ref_id": "@e999"}), "ref_not_found");
+    proc.call_error_code(7, "click_ref", json!({"ref_id": "e1"}), "invalid_ref");
+    proc.call_error_code(
+        8,
+        "click_ref",
+        json!({"ref_id": "@e1", "clicks": 3}),
+        "invalid_arguments",
+    );
+    proc.call_error_code(
+        9,
+        "get_ui_tree",
+        json!({"appname": "DemoApp"}),
+        "invalid_arguments",
+    );
+    proc.call_error_code(
+        10,
+        "get_ui_tree",
+        json!({"app_name": "  "}),
+        "invalid_arguments",
+    );
+    proc.call_error_code(
+        11,
+        "mouse_action",
+        json!({"action": "drag", "x": 250, "y": 320}),
+        "invalid_arguments",
+    );
+    proc.call_error_code(12, "press_hotkey", json!({"keys": []}), "invalid_arguments");
+    proc.call_error_code(
+        13,
+        "take_screenshot",
+        json!({"app_name": "DemoApp", "region": {"x": 0, "y": 0, "w": 10, "h": 10}}),
+        "invalid_arguments",
+    );
+    proc.call_error_code(
+        14,
+        "focus_app",
+        json!({"app_name": "1Password"}),
+        "blocked_app",
+    );
+    proc.call_error_code(
+        15,
+        "mouse_action",
+        json!({"action": "click", "x": 999999, "y": 999999}),
+        "out_of_bounds",
+    );
+    proc.call_error_code(17, "focus_app", json!({}), "invalid_arguments");
+    proc.call_error_code(18, "type_text", json!({}), "invalid_arguments");
+    proc.call_error_code(
+        19,
+        "mouse_action",
+        json!({"action": "click", "x": 250, "y": 320, "end_x": 300, "end_y": 320}),
+        "invalid_arguments",
+    );
+
+    // The same MCP connection remains usable after all rejected calls.
+    let info = proc.call_json(20, "get_system_info", json!({}));
+    assert_eq!(info["frontmost_app"]["name"], "DemoApp");
+    proc.shutdown_and_verify_clean_stdout();
+}
+
+#[test]
+fn stdio_demo_stale_ref_and_snapshot_mismatch_recover_on_same_connection() {
+    let mut proc = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut proc);
+    verify_tools(&mut proc);
+
+    // Minimal protocol flow (T11): extract S1/R1 and S2/R2 dynamically from JSON text blocks.
+    let tree1 = proc.call_json(4, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let s1 = tree1["snapshot_id"]
+        .as_str()
+        .expect("snapshot_id must be present")
+        .to_string();
+    let r1 = tree1["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 1")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tree2 = proc.call_json(5, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let s2 = tree2["snapshot_id"].as_str().unwrap().to_string();
+    let r2 = tree2["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 2")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(s1, s2);
+    assert_ne!(r1, r2);
+
+    // 1. Stale R1 without snapshot_id -> ref_not_found (reports updated non-@e1 range)
+    proc.call_error_code(6, "click_ref", json!({"ref_id": r1}), "ref_not_found");
+
+    // 2. New R2 paired with old S1 -> snapshot_mismatch
+    proc.call_error_code(
+        7,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": s1}),
+        "snapshot_mismatch",
+    );
+
+    // 3. Malformed snapshot_id -> invalid_arguments
+    proc.call_error_code(
+        8,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": "@e1"}),
+        "invalid_arguments",
+    );
+
+    // 4. Matching R2 + S2 -> succeeds on the same connection
+    let click2 = proc.call_json(9, "click_ref", json!({"ref_id": r2, "snapshot_id": s2}));
+    assert_eq!(click2["dry_run"], true);
+    assert_eq!(click2["snapshot_id"], s2);
+    assert_eq!(click2["ref_id"], r2);
+    assert_eq!(click2["clicked_at"], json!({"x": 250.0, "y": 320.0}));
+
+    // 5. Re-read tree and click R3 omitting optional snapshot_id (legacy / text-only recovery)
+    let tree3 = proc.call_json(10, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let r3 = tree3["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["title"] == "Submit")
+        .expect("Submit button in snapshot 3")["ref_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(r2, r3);
+    let click3 = proc.call_json(11, "click_ref", json!({"ref_id": r3}));
+    assert_eq!(click3["dry_run"], true);
+    assert_eq!(click3["ref_id"], r3);
+    assert_eq!(click3["clicked_at"], json!({"x": 250.0, "y": 320.0}));
+
+    proc.shutdown_and_verify_clean_stdout();
+
+    // 6. Restarted process must not inherit cache and must reject old explicit snapshot_id S2.
+    let mut restarted = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut restarted);
+    restarted.call_error_code(
+        4,
+        "click_ref",
+        json!({"ref_id": r2, "snapshot_id": s2}),
+        "no_snapshot",
+    );
+    let fresh_tree = restarted.call_json(5, "get_ui_tree", json!({"app_name": "DemoApp"}));
+    let fresh_ref = fresh_tree["elements"][0]["ref_id"].as_str().unwrap();
+    restarted.call_error_code(
+        6,
+        "click_ref",
+        json!({"ref_id": fresh_ref, "snapshot_id": s2}),
+        "snapshot_mismatch",
+    );
+    restarted.shutdown_and_verify_clean_stdout();
 }

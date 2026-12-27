@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,10 +11,11 @@ use std::time::{Duration, Instant};
 use crate::coords::{DisplayInfo, Point, Rect, split_scroll_deltas};
 use crate::platform::{
     AppIdentity, CapturedImage, MouseButton, PermissionStatus, PlatformBackend, PlatformError,
-    ScreenshotTarget, WindowInfo, looks_like_stage_manager_thumbnail, select_best_window_index,
+    PointHitInfo, PointHitResult, RawUiTreeCapture, ScreenshotTarget, WindowInfo,
+    looks_like_stage_manager_thumbnail, select_best_window_index,
 };
 use crate::safety::{ModifierKey, NormalizedHotkey};
-use crate::ui_tree::{RawUiNode, UiTreeSnapshot, prune_ui_tree};
+use crate::ui_tree::{RawUiNode, identity_scan_depth};
 
 // ---------------------------------------------------------------------------
 // Minimal, RAII-managed macOS CoreFoundation / CoreGraphics / Accessibility /
@@ -70,6 +70,10 @@ const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 
 const K_AX_ERROR_SUCCESS: i32 = 0;
+const K_AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const K_AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
+const K_AX_ERROR_API_DISABLED: i32 = -25211;
+const K_AX_ERROR_NO_VALUE: i32 = -25212;
 const K_AX_VALUE_TYPE_CG_POINT: i32 = 1;
 const K_AX_VALUE_TYPE_CG_SIZE: i32 = 2;
 
@@ -200,6 +204,12 @@ unsafe extern "C" {
     ) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
     fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> i32;
+    fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> i32;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
     fn AXUIElementSetMessagingTimeout(element: AXUIElementRef, timeout_in_seconds: f32) -> i32;
 }
@@ -653,6 +663,16 @@ unsafe fn ax_get_string(element: AXUIElementRef, attr: &str) -> Option<String> {
     None
 }
 
+// Keep tree collection and point verification on the same title precedence.
+unsafe fn ax_control_title(element: AXUIElementRef) -> Option<String> {
+    unsafe { ax_get_string(element, "AXTitle") }
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| {
+            unsafe { ax_get_string(element, "AXPlaceholderValue") }
+                .filter(|title| !title.trim().is_empty())
+        })
+}
+
 unsafe fn ax_get_bool(element: AXUIElementRef, attr: &str) -> Option<bool> {
     let owned = unsafe { ax_copy_attr(element, attr) }?;
     unsafe { cf_bool_to_rust(owned.as_ptr()) }
@@ -737,25 +757,31 @@ unsafe fn walk_ax_element(
     depth: usize,
     max_depth: usize,
     remaining_budget: &mut usize,
+    raw_truncated: &mut bool,
 ) -> Option<RawUiNode> {
-    if depth > max_depth || *remaining_budget == 0 || element.is_null() {
+    if depth > max_depth || element.is_null() {
+        return None;
+    }
+    if *remaining_budget == 0 {
+        *raw_truncated = true;
         return None;
     }
     *remaining_budget -= 1;
 
     let role = unsafe { ax_get_string(element, "AXRole") }.unwrap_or_else(|| "AXUnknown".into());
     let subrole = unsafe { ax_get_string(element, "AXSubrole") };
-    let title = unsafe { ax_get_string(element, "AXTitle") }
-        .or_else(|| unsafe { ax_get_string(element, "AXPlaceholderValue") });
+    let identifier = unsafe { ax_get_string(element, "AXIdentifier") };
+    let title = unsafe { ax_control_title(element) };
     let value = unsafe { ax_get_string(element, "AXValue") };
     let description = unsafe { ax_get_string(element, "AXDescription") }
         .or_else(|| unsafe { ax_get_string(element, "AXHelp") });
     let bounds = unsafe { ax_get_bounds(element) };
     let enabled = unsafe { ax_get_bool(element, "AXEnabled") }.unwrap_or(true);
     let hidden = unsafe { ax_get_bool(element, "AXHidden") }.unwrap_or(false);
+    let modal = unsafe { ax_get_bool(element, "AXModal") }.unwrap_or(false);
 
     let mut children = Vec::new();
-    if depth < max_depth && !hidden && *remaining_budget > 0 {
+    if !hidden {
         let children_cf = unsafe { ax_copy_attr(element, "AXVisibleChildren") }
             .filter(|arr| unsafe {
                 CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
@@ -766,19 +792,32 @@ unsafe fn walk_ax_element(
             && unsafe { CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() }
         {
             let count = unsafe { CFArrayGetCount(arr.as_ptr()) };
-            let ax_type_id = unsafe { AXUIElementGetTypeID() };
-            for idx in 0..count {
-                if *remaining_budget == 0 {
-                    break;
+            if depth >= max_depth {
+                if count > 0 {
+                    *raw_truncated = true;
                 }
-                let child_ptr = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
-                if !child_ptr.is_null()
-                    && unsafe { CFGetTypeID(child_ptr) == ax_type_id }
-                    && let Some(child_node) = unsafe {
-                        walk_ax_element(child_ptr, depth + 1, max_depth, remaining_budget)
+            } else {
+                let ax_type_id = unsafe { AXUIElementGetTypeID() };
+                for idx in 0..count {
+                    if *remaining_budget == 0 {
+                        *raw_truncated = true;
+                        break;
                     }
-                {
-                    children.push(child_node);
+                    let child_ptr = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), idx) };
+                    if !child_ptr.is_null()
+                        && unsafe { CFGetTypeID(child_ptr) == ax_type_id }
+                        && let Some(child_node) = unsafe {
+                            walk_ax_element(
+                                child_ptr,
+                                depth + 1,
+                                max_depth,
+                                remaining_budget,
+                                raw_truncated,
+                            )
+                        }
+                    {
+                        children.push(child_node);
+                    }
                 }
             }
         }
@@ -787,12 +826,14 @@ unsafe fn walk_ax_element(
     Some(RawUiNode {
         role,
         subrole,
+        identifier,
         title,
         value,
         description,
         bounds,
         enabled,
         visible: !hidden,
+        modal,
         children,
     })
 }
@@ -832,7 +873,7 @@ fn match_running_apps(apps: &[RunningAppInfo], q_lower: &str) -> Option<AppIdent
 }
 
 /// Native macOS backend powered by CoreGraphics, ApplicationServices (`AXUIElement`),
-/// AppKit (`NSWorkspace` / `NSRunningApplication`), `arboard` + `pbcopy`/`pbpaste` fallback,
+/// AppKit (`NSWorkspace` / `NSRunningApplication`), `NSPasteboard` and `arboard`,
 /// and macOS built-in `/usr/sbin/screencapture`.
 #[derive(Debug, Default)]
 pub struct MacOsBackend;
@@ -1079,6 +1120,80 @@ impl MacOsBackend {
             }
             thread::sleep(Duration::from_millis(30));
         }
+    }
+
+    fn read_raw_ui_tree_for_identity(
+        &self,
+        target: AppIdentity,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError> {
+        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(target.pid as i32) })
+            .ok_or_else(|| {
+                PlatformError::OsError(format!(
+                    "AXUIElementCreateApplication failed for pid {}",
+                    target.pid
+                ))
+            })?;
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
+
+        // Prefer focused window, then main window, then first AXWindows item, then app element.
+        let root_window = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+            .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
+            .or_else(|| {
+                let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
+                if unsafe {
+                    CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID()
+                        && CFArrayGetCount(arr.as_ptr()) > 0
+                } {
+                    let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
+                    if !first.is_null() {
+                        return CfOwned::new(unsafe { CFRetain(first) });
+                    }
+                }
+                None
+            });
+
+        let scan_depth = identity_scan_depth(max_depth);
+        let mut visit_budget = max_nodes.saturating_mul(25).max(3000);
+        let mut raw_truncated = false;
+        let (window_title, window_bounds, roots) = if let Some(win) = root_window {
+            let title = unsafe { ax_get_string(win.as_ptr(), "AXTitle") };
+            let wb = unsafe { ax_get_bounds(win.as_ptr()) };
+            let bounds = (!wb.is_empty()).then_some(wb);
+            let node = unsafe {
+                walk_ax_element(
+                    win.as_ptr(),
+                    0,
+                    scan_depth,
+                    &mut visit_budget,
+                    &mut raw_truncated,
+                )
+            };
+            (title, bounds, node.into_iter().collect::<Vec<_>>())
+        } else {
+            let title = unsafe { ax_get_string(ax_app.as_ptr(), "AXTitle") };
+            let node = unsafe {
+                walk_ax_element(
+                    ax_app.as_ptr(),
+                    0,
+                    scan_depth,
+                    &mut visit_budget,
+                    &mut raw_truncated,
+                )
+            };
+            (title, None, node.into_iter().collect::<Vec<_>>())
+        };
+
+        Ok(RawUiTreeCapture {
+            app_name: target.name,
+            pid: target.pid,
+            bundle_id: target.bundle_id,
+            window_title,
+            window_bounds,
+            roots,
+            raw_truncated,
+        })
     }
 
     fn event_source(&self) -> Option<CfOwned> {
@@ -1405,12 +1520,12 @@ impl PlatformBackend for MacOsBackend {
         )))
     }
 
-    fn read_ui_tree(
+    fn read_raw_ui_tree(
         &self,
         app_name: Option<&str>,
         max_depth: usize,
         max_nodes: usize,
-    ) -> Result<UiTreeSnapshot, PlatformError> {
+    ) -> Result<RawUiTreeCapture, PlatformError> {
         self.require_accessibility()?;
 
         let target = if let Some(name) = app_name.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1423,51 +1538,116 @@ impl PlatformBackend for MacOsBackend {
             })?
         };
 
-        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(target.pid as i32) })
-            .ok_or_else(|| {
-                PlatformError::OsError(format!(
-                    "AXUIElementCreateApplication failed for pid {}",
-                    target.pid
-                ))
-            })?;
-        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
+        self.read_raw_ui_tree_for_identity(target, max_depth, max_nodes)
+    }
 
-        // Prefer focused window, then main window, then first AXWindows item, then app element.
-        let root_window = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
-            .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
-            .or_else(|| {
-                let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
-                if unsafe {
-                    CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID()
-                        && CFArrayGetCount(arr.as_ptr()) > 0
-                } {
-                    let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
-                    if !first.is_null() {
-                        return CfOwned::new(unsafe { CFRetain(first) });
-                    }
-                }
-                None
-            });
+    fn read_raw_ui_tree_for_pid(
+        &self,
+        pid: u32,
+        max_depth: usize,
+        max_nodes: usize,
+    ) -> Result<RawUiTreeCapture, PlatformError> {
+        self.require_accessibility()?;
 
-        let mut visit_budget = max_nodes.saturating_mul(25).max(3000);
-        let (window_title, roots) = if let Some(win) = root_window {
-            let title = unsafe { ax_get_string(win.as_ptr(), "AXTitle") };
-            let node = unsafe { walk_ax_element(win.as_ptr(), 0, max_depth, &mut visit_budget) };
-            (title, node.into_iter().collect::<Vec<_>>())
+        let target = if let Some(info) = ns_running_app_for_pid(pid) {
+            info.to_identity()
+        } else if let Some(front) = self.get_frontmost_app()?
+            && front.pid == pid
+        {
+            front
+        } else if let Some(win) = self
+            .query_windows(false)?
+            .into_iter()
+            .find(|w| w.pid == pid)
+        {
+            AppIdentity {
+                name: win.app_name,
+                pid,
+                bundle_name: None,
+                bundle_id: None,
+            }
         } else {
-            let title = unsafe { ax_get_string(ax_app.as_ptr(), "AXTitle") };
-            let node = unsafe { walk_ax_element(ax_app.as_ptr(), 0, max_depth, &mut visit_budget) };
-            (title, node.into_iter().collect::<Vec<_>>())
+            return Err(PlatformError::NotFound(format!(
+                "No running macOS application found with pid {pid}"
+            )));
         };
 
-        Ok(prune_ui_tree(
-            &roots,
-            target.name,
-            target.pid,
-            window_title,
-            max_depth,
-            max_nodes,
-        ))
+        self.read_raw_ui_tree_for_identity(target, max_depth, max_nodes)
+    }
+
+    fn hit_test_point(&self, point: Point) -> Result<PointHitResult, PlatformError> {
+        self.require_accessibility()?;
+        let sys = CfOwned::new(unsafe { AXUIElementCreateSystemWide() }).ok_or_else(|| {
+            PlatformError::OsError("AXUIElementCreateSystemWide failed".to_string())
+        })?;
+        unsafe { AXUIElementSetMessagingTimeout(sys.as_ptr(), 0.5) };
+
+        let mut hit_ptr: AXUIElementRef = std::ptr::null();
+        let err = unsafe {
+            AXUIElementCopyElementAtPosition(
+                sys.as_ptr(),
+                point.x as f32,
+                point.y as f32,
+                &raw mut hit_ptr,
+            )
+        };
+        match err {
+            K_AX_ERROR_SUCCESS => {}
+            K_AX_ERROR_NO_VALUE => return Ok(PointHitResult::NoElement),
+            K_AX_ERROR_API_DISABLED => {
+                return Err(PlatformError::PermissionDenied(
+                    "Accessibility API is disabled while hit-testing point.".to_string(),
+                ));
+            }
+            K_AX_ERROR_NOT_IMPLEMENTED | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED => {
+                return Ok(PointHitResult::Unsupported);
+            }
+            other => {
+                return Err(PlatformError::OsError(format!(
+                    "AXUIElementCopyElementAtPosition failed (AXError={other})"
+                )));
+            }
+        }
+        let Some(hit) = CfOwned::new(hit_ptr) else {
+            return Ok(PointHitResult::NoElement);
+        };
+
+        let mut pid: i32 = 0;
+        let pid_err = unsafe { AXUIElementGetPid(hit.as_ptr(), &raw mut pid) };
+        if pid_err == K_AX_ERROR_API_DISABLED {
+            return Err(PlatformError::PermissionDenied(
+                "Accessibility API is disabled while reading hit element PID.".to_string(),
+            ));
+        }
+        if pid_err != K_AX_ERROR_SUCCESS || pid <= 0 {
+            return Err(PlatformError::OsError(format!(
+                "AXUIElementGetPid failed for hit element (AXError={pid_err}, pid={pid})"
+            )));
+        }
+
+        let role = unsafe { ax_get_string(hit.as_ptr(), "AXRole") };
+        let subrole = unsafe { ax_get_string(hit.as_ptr(), "AXSubrole") };
+        let identifier = unsafe { ax_get_string(hit.as_ptr(), "AXIdentifier") };
+        let title = unsafe { ax_control_title(hit.as_ptr()) }
+            .or_else(|| unsafe { ax_get_string(hit.as_ptr(), "AXDescription") })
+            .or_else(|| {
+                if role.as_deref() == Some("AXStaticText") {
+                    unsafe { ax_get_string(hit.as_ptr(), "AXValue") }
+                } else {
+                    None
+                }
+            });
+        let raw_bounds = unsafe { ax_get_bounds(hit.as_ptr()) };
+        let bounds = (!raw_bounds.is_empty()).then_some(raw_bounds);
+
+        Ok(PointHitResult::Hit(PointHitInfo {
+            pid: pid as u32,
+            role,
+            subrole,
+            identifier,
+            title,
+            bounds,
+        }))
     }
 
     fn capture_screenshot(&self, target: ScreenshotTarget) -> Result<CapturedImage, PlatformError> {
@@ -1773,9 +1953,9 @@ impl PlatformBackend for MacOsBackend {
         Ok(())
     }
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError> {
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError> {
         self.require_accessibility()?;
-        for ch in text.chars() {
+        for ch in chars {
             self.post_unicode_char(ch)?;
             thread::sleep(Duration::from_millis(3));
         }
@@ -1803,54 +1983,47 @@ impl PlatformBackend for MacOsBackend {
         self.post_keycode(keycode, flags)
     }
 
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        self.require_accessibility()
+    }
+
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError> {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            match cb.get_text() {
-                Ok(text) => return Ok(Some(text)),
-                Err(arboard::Error::ContentNotAvailable) => return Ok(None),
-                Err(_) => {}
+        // An image-only pasteboard and an empty pasteboard both lack a text type.
+        // Only the latter can safely be restored by clearing it.
+        let _pool = AutoreleasePool::push();
+        let board =
+            unsafe { msg_send_0_id(objc_class(c"NSPasteboard"), objc_sel(c"generalPasteboard")) };
+        let items = unsafe { msg_send_0_id(board, objc_sel(c"pasteboardItems")) };
+        if items.is_null() {
+            return Err(PlatformError::OsError(
+                "Cannot inspect clipboard items".into(),
+            ));
+        }
+        match unsafe { msg_send_0_isize(items, objc_sel(c"count")) } {
+            0 => return Ok(None),
+            1 => {}
+            _ => {
+                return Err(PlatformError::OsError(
+                    "Multiple clipboard items cannot be restored as text".into(),
+                ));
             }
         }
-        let output = Command::new("/usr/bin/pbpaste")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| PlatformError::OsError(format!("pbpaste failed: {e}")))?;
-        if output.status.success() {
-            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
-        } else {
-            Ok(None)
-        }
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .map(Some)
+            .map_err(|_| PlatformError::OsError("Cannot back up clipboard contents as text".into()))
     }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError> {
-        if let Ok(mut cb) = arboard::Clipboard::new()
-            && cb.set_text(text.to_string()).is_ok()
-        {
-            return Ok(());
-        }
-        let mut child = Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| PlatformError::OsError(format!("pbcopy failed to spawn: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| PlatformError::OsError(format!("pbcopy write failed: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| PlatformError::OsError(format!("pbcopy wait failed: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(PlatformError::OsError(format!(
-                "pbcopy exited with status {status}"
-            )))
-        }
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text))
+            .map_err(|_| PlatformError::OsError("Cannot write clipboard text".into()))
+    }
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.clear())
+            .map_err(|_| PlatformError::OsError("Cannot clear temporary clipboard text".into()))
     }
 }
 
