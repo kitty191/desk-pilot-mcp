@@ -39,6 +39,8 @@ pub struct UiElementRef {
     pub ref_id: String,
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub subrole: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -82,6 +84,24 @@ pub enum UiTreeError {
         "Cached UI tree snapshot for '{app_name}' expired ({age_secs}s old). Call `get_ui_tree` again to refresh."
     )]
     SnapshotExpired { app_name: String, age_secs: u64 },
+}
+
+/// Maps semantic accessibility subroles (such as macOS window control traffic-light buttons)
+/// to `(normalized_subrole, fallback_title)` so unlabeled standard buttons remain self-descriptive.
+fn semantic_subrole_metadata(
+    subrole: Option<&str>,
+) -> (Option<&'static str>, Option<&'static str>) {
+    match subrole {
+        Some("AXCloseButton") => (Some("CloseButton"), Some("Close Window")),
+        Some("AXMinimizeButton") => (Some("MinimizeButton"), Some("Minimize Window")),
+        Some("AXFullScreenButton") => (Some("FullScreenButton"), Some("Full Screen")),
+        Some("AXZoomButton") => (Some("ZoomButton"), Some("Zoom Window")),
+        Some("AXClearButton") => (Some("ClearButton"), Some("Clear")),
+        Some("AXSearchButton") => (Some("SearchButton"), Some("Search")),
+        Some("AXIncrementArrow") => (Some("IncrementArrow"), Some("Increment")),
+        Some("AXDecrementArrow") => (Some("DecrementArrow"), Some("Decrement")),
+        _ => (None, None),
+    }
 }
 
 /// Maps platform accessibility role names into concise interactive roles,
@@ -233,13 +253,16 @@ fn walk_node(
             *truncated = true;
             return;
         }
+        let (norm_subrole, fallback_title) = semantic_subrole_metadata(node.subrole.as_deref());
         let title = sanitize_text(node.title.as_deref())
-            .or_else(|| sanitize_text(node.description.as_deref()));
+            .or_else(|| sanitize_text(node.description.as_deref()))
+            .or_else(|| fallback_title.map(str::to_string));
         let value = sanitize_text(node.value.as_deref());
         let ref_id = format!("@e{}", elements.len() + 1);
         elements.push(UiElementRef {
             ref_id,
             role: role.to_string(),
+            subrole: norm_subrole.map(str::to_string),
             title,
             value,
             center: node.bounds.center(),
@@ -257,6 +280,7 @@ fn walk_node(
         elements.push(UiElementRef {
             ref_id,
             role: row_role.to_string(),
+            subrole: None,
             title: Some(row_label),
             value: None,
             center: node.bounds.center(),
@@ -604,5 +628,35 @@ mod tests {
         assert_eq!(snapshot.elements[0].role, "SidebarItem");
         assert_eq!(snapshot.elements[0].title.as_deref(), Some("隐私与安全性"));
         assert_eq!(snapshot.elements[0].center, Point::new(110.0, 130.0));
+    }
+
+    #[test]
+    fn populates_semantic_titles_and_subroles_for_window_control_buttons() {
+        let mut close_btn = node("AXButton", None, Rect::new(12.0, 12.0, 14.0, 14.0), vec![]);
+        close_btn.subrole = Some("AXCloseButton".to_string());
+
+        let mut min_btn = node("AXButton", None, Rect::new(32.0, 12.0, 14.0, 14.0), vec![]);
+        min_btn.subrole = Some("AXMinimizeButton".to_string());
+
+        let mut full_btn = node("AXButton", None, Rect::new(52.0, 12.0, 14.0, 14.0), vec![]);
+        full_btn.subrole = Some("AXFullScreenButton".to_string());
+
+        let snapshot = prune_ui_tree(&[close_btn, min_btn, full_btn], "计算器", 1, None, 4, 50);
+        assert_eq!(snapshot.total_elements, 3);
+        assert_eq!(snapshot.elements[0].subrole.as_deref(), Some("CloseButton"));
+        assert_eq!(snapshot.elements[0].title.as_deref(), Some("Close Window"));
+        assert_eq!(
+            snapshot.elements[1].subrole.as_deref(),
+            Some("MinimizeButton")
+        );
+        assert_eq!(
+            snapshot.elements[1].title.as_deref(),
+            Some("Minimize Window")
+        );
+        assert_eq!(
+            snapshot.elements[2].subrole.as_deref(),
+            Some("FullScreenButton")
+        );
+        assert_eq!(snapshot.elements[2].title.as_deref(), Some("Full Screen"));
     }
 }

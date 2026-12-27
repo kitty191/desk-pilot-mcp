@@ -124,11 +124,20 @@ pub struct ScreenshotMetadata {
     pub logical_height: f64,
     pub image_width: u32,
     pub image_height: u32,
+    /// Physical display Retina backing scale factor (DPR, e.g. 2.0 on Retina Macs).
     pub scale_factor: f64,
+    /// Actual returned image-pixel-to-logical-point ratio after `--max-image-width` downsampling (`image_width / logical_width`).
+    pub effective_scale: f64,
+    pub effective_scale_x: f64,
+    pub effective_scale_y: f64,
     pub format: String,
     pub note: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10_000.0).round() / 10_000.0
 }
 
 impl ScreenshotMetadata {
@@ -143,19 +152,31 @@ impl ScreenshotMetadata {
         format: impl Into<String>,
         warning: Option<String>,
     ) -> Self {
+        let eff_x = if logical_width > 0.0 {
+            round4(f64::from(image_width) / logical_width)
+        } else {
+            1.0
+        };
+        let eff_y = if logical_height > 0.0 {
+            round4(f64::from(image_height) / logical_height)
+        } else {
+            eff_x
+        };
         let note = if origin.x == 0.0 && origin.y == 0.0 {
             format!(
-                "Click coordinates MUST use logical screen points (0..{}, 0..{}).",
+                "Click coordinates MUST use logical screen points (0..{}, 0..{}). Conversion from returned image pixels: logical_x = image_x / {eff_x}, logical_y = image_y / {eff_y} (effective_scale={eff_x}, display_dpr={scale_factor}). Do NOT divide image pixels by scale_factor when downsampled.",
                 logical_width.round() as i64,
-                logical_height.round() as i64
+                logical_height.round() as i64,
             )
         } else {
             format!(
-                "Click coordinates MUST use global logical screen points ({}..{}, {}..{}).",
+                "Click coordinates MUST use global logical screen points ({}..{}, {}..{}). Conversion from returned image pixels: logical_x = {} + image_x / {eff_x}, logical_y = {} + image_y / {eff_y} (effective_scale={eff_x}, display_dpr={scale_factor}). Do NOT divide image pixels by scale_factor when downsampled.",
                 origin.x.round() as i64,
                 (origin.x + logical_width).round() as i64,
                 origin.y.round() as i64,
-                (origin.y + logical_height).round() as i64
+                (origin.y + logical_height).round() as i64,
+                origin.x.round() as i64,
+                origin.y.round() as i64,
             )
         };
         Self {
@@ -166,6 +187,9 @@ impl ScreenshotMetadata {
             image_width,
             image_height,
             scale_factor,
+            effective_scale: eff_x,
+            effective_scale_x: eff_x,
+            effective_scale_y: eff_y,
             format: format.into(),
             note,
             warning,
@@ -540,5 +564,26 @@ mod tests {
         let sum_y: i32 = steps.iter().map(|(_, y)| *y).sum();
         assert_eq!(sum_x, 17);
         assert_eq!(sum_y, -120);
+    }
+
+    #[test]
+    fn screenshot_metadata_distinguishes_display_dpr_and_downsampled_effective_scale() {
+        // 400x300 logical region on 2.0x Retina -> 800x600 physical -> downsampled to 640x480.
+        let meta = ScreenshotMetadata::new(
+            Point::new(100.0, 200.0),
+            400.0,
+            300.0,
+            640,
+            480,
+            2.0,
+            "jpeg",
+            None,
+        );
+        assert_eq!(meta.scale_factor, 2.0);
+        assert!((meta.effective_scale - 1.6).abs() < 1e-6);
+        assert!((meta.effective_scale_x - 1.6).abs() < 1e-6);
+        assert!((meta.effective_scale_y - 1.6).abs() < 1e-6);
+        assert!(meta.note.contains("effective_scale=1.6"));
+        assert!(meta.note.contains("display_dpr=2"));
     }
 }
