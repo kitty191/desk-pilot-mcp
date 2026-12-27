@@ -11,6 +11,8 @@ A fast, single-binary, zero-external-runtime-dependency **Rust Computer Use MCP 
 
 Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness**. Client-specific end-to-end verification is tracked in the [compatibility matrix](./docs/client-compatibility.md). The cross-client response and recovery contract is documented in [tool-contract.md](./docs/tool-contract.md).
 
+Once a version is published, its SHA-256-checksummed binaries will be available from [GitHub Releases](https://github.com/kitty191/desk-pilot-mcp/releases). See the [installation guide](./docs/install.md) for architecture selection, setup, and platform support boundaries.
+
 ---
 
 ## Why `desk-pilot-mcp`?
@@ -68,12 +70,14 @@ Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity*
 
 ## Quick Start
 
-### 1. Build the Release Binary
+### 1. Download or Build the Release Binary
+
+When available, prebuilt, versioned archives can be downloaded from [GitHub Releases](https://github.com/kitty191/desk-pilot-mcp/releases). Follow the [installation guide](./docs/install.md) to select your platform and verify its SHA-256 checksum.
 
 ```bash
 git clone https://github.com/kitty191/desk-pilot-mcp.git
 cd desk-pilot-mcp
-cargo build --release
+cargo build --release --locked
 ```
 
 The standalone binary is produced at:

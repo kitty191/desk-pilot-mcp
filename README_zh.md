@@ -11,6 +11,8 @@
 
 提供面向 **CC Switch**、**Antigravity**、**Claude Code**、**Codex** 和 **DeepSeek Harness** 的 `stdio` MCP 配置示例。各客户端的端到端验证状态见[兼容性矩阵](./docs/client-compatibility.md)，跨客户端返回值和错误恢复契约见[工具契约](./docs/tool-contract.md)。
 
+版本发布后，可从 [GitHub Releases](https://github.com/kitty191/desk-pilot-mcp/releases) 下载带版本号和 SHA-256 校验值的预编译程序。架构选择、安装步骤和平台支持边界见[安装指南](./docs/install.md)。
+
 ---
 
 ## 为什么选择 `desk-pilot-mcp`？
@@ -68,12 +70,14 @@
 
 ## 快速开始
 
-### 1. 编译发布版单文件二进制
+### 1. 下载或编译发布版单文件二进制
+
+版本发布后，也可以从 [GitHub Releases](https://github.com/kitty191/desk-pilot-mcp/releases) 下载预编译包。请按[安装指南](./docs/install.md)选择平台并校验 SHA-256。
 
 ```bash
 git clone https://github.com/kitty191/desk-pilot-mcp.git
 cd desk-pilot-mcp
-cargo build --release
+cargo build --release --locked
 ```
 
 编译完成后的单文件二进制路径为：
