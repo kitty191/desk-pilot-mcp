@@ -5,7 +5,7 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const [, , launcher, binary] = process.argv
 assert(launcher && binary, 'Usage: node tests/dsh-smoke.mjs <dsh npm launcher> <desk-pilot-mcp>')
@@ -33,6 +33,22 @@ try {
     serverName: 'desk_pilot', transport: 'stdio', command, args: ['demo'], env: {},
     startupTimeoutMs: 15000, failOnStartupError: true,
   }, [])
+
+  const broken = host.mount(host.validate({
+    serverName: 'desk_pilot', transport: 'stdio', command: process.execPath,
+    args: [fileURLToPath(new URL('./disconnect-demo.mjs', import.meta.url)), command],
+    env: {}, startupTimeoutMs: 15000, failOnStartupError: true,
+  }, []))
+  try {
+    await broken.ready
+    const run = name => ctx.tools.get('mcp__desk_pilot__' + name)
+      .execute({}, { signal: AbortSignal.timeout(5000) })
+    assert.equal((await run('get_system_info')).structuredContent.dry_run, true)
+    await assert.rejects(run('list_windows'), /closed|disconnected|EOF|transport/i)
+    console.log('DSH reported a mid-call disconnect')
+  } finally {
+    await broken.dispose()
+  }
 
   let previousRunSnapshotId = null
   for (let run = 1; run <= 2; run++) {
