@@ -245,6 +245,12 @@ impl DeskPilotServer {
     /// 2) Frontmost application blocklist check (name + bundle_id)
     /// 3) Cooldown and burst rate limiter
     async fn enforce_mutation_guardrails(&self) -> Result<(), String> {
+        // Dry-run never dispatches an OS input event, so it must remain usable on
+        // headless hosts where CoreGraphics cannot report a display or active app.
+        if self.config.dry_run {
+            return self.rate_limiter.acquire().await.map_err(|e| e.to_string());
+        }
+
         let backend = Arc::clone(&self.backend);
         let (cursor_res, frontmost_res) = tokio::task::spawn_blocking(move || {
             let cursor = backend.get_cursor_position();
@@ -260,9 +266,22 @@ impl DeskPilotServer {
             })?;
             check_failsafe(cursor, &self.config).map_err(|e| e.to_string())?;
         }
-        if let Ok(Some(app)) = frontmost_res {
-            check_active_app_allowed(Some(&app.name), app.bundle_id.as_deref(), &self.config)
-                .map_err(|e| e.to_string())?;
+        match frontmost_res {
+            Ok(Some(app)) => {
+                check_active_app_allowed(Some(&app.name), app.bundle_id.as_deref(), &self.config)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(None) => {
+                return Err(
+                    "Safety check failed because the frontmost application could not be identified"
+                        .to_string(),
+                );
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Safety check failed because the frontmost application could not be read: {err}"
+                ));
+            }
         }
 
         self.rate_limiter
@@ -280,6 +299,20 @@ impl DeskPilotServer {
         check_target_app_allowed(Some(target), None, &self.config).map_err(|e| e.to_string())?;
         if self.config.dry_run {
             return Ok(false);
+        }
+
+        // Target activation is itself a real focus side effect. Honor the physical
+        // failsafe before the activation, then perform the complete guardrail check
+        // again immediately before sending input.
+        if !self.config.disable_failsafe {
+            let backend = Arc::clone(&self.backend);
+            let cursor = tokio::task::spawn_blocking(move || backend.get_cursor_position())
+                .await
+                .map_err(|e| format!("Internal task join error: {e}"))?
+                .map_err(|e| {
+                    format!("Failsafe check failed because cursor position could not be read: {e}")
+                })?;
+            check_failsafe(cursor, &self.config).map_err(|e| e.to_string())?;
         }
 
         let backend = Arc::clone(&self.backend);
@@ -305,6 +338,36 @@ impl DeskPilotServer {
     }
 
     async fn validate_logical_point(&self, point: Point) -> Result<(), String> {
+        if self.config.dry_run {
+            if !point.is_finite() {
+                return Err(format!(
+                    "Coordinates must be finite numbers, got ({}, {})",
+                    point.x, point.y
+                ));
+            }
+            let backend = Arc::clone(&self.backend);
+            let displays = tokio::task::spawn_blocking(move || backend.get_displays())
+                .await
+                .map_err(|e| format!("Internal task join error: {e}"))?;
+            let virtual_display = crate::coords::DisplayInfo {
+                id: 1,
+                x: 0.0,
+                y: 0.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                scale_factor: 1.0,
+                is_primary: true,
+            };
+            let geometry = match displays {
+                Ok(displays) if !displays.is_empty() => displays,
+                // Keep dry-run useful on headless hosts while still checking bounds
+                // against the fallback backend's virtual 1920x1080 geometry.
+                Ok(_) | Err(_) => vec![virtual_display],
+            };
+            return validate_point_in_displays(point, &geometry)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        }
         let backend = Arc::clone(&self.backend);
         let displays = tokio::task::spawn_blocking(move || backend.get_displays())
             .await
@@ -1199,6 +1262,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(failsafe.is_error, Some(true));
+        assert!(mock.recorded_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocks_input_when_frontmost_app_cannot_be_read() {
+        let mock = Arc::new(MockBackend::new());
+        *mock.frontmost_error.lock().unwrap() = Some("simulated query failure".to_string());
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+        let result = server
+            .mouse_action(Parameters(MouseActionParams {
+                action: MouseActionKind::Click,
+                x: 300.0,
+                y: 300.0,
+                end_x: None,
+                end_y: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(mock.recorded_actions().is_empty());
+        let ContentBlock::Text(message) = &result.content[0] else {
+            panic!("expected text error block");
+        };
+        assert!(
+            message
+                .text
+                .contains("frontmost application could not be read")
+        );
+    }
+
+    #[tokio::test]
+    async fn targeted_input_checks_failsafe_before_refocusing_app() {
+        let mock = Arc::new(MockBackend::new());
+        *mock.cursor.lock().unwrap() = Point::new(0.0, 0.0);
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "Antigravity".to_string(),
+            pid: 888,
+            bundle_name: None,
+            bundle_id: None,
+        });
+        let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
+        let result = server
+            .type_text(Parameters(TypeTextParams {
+                text: "hello".to_string(),
+                mode: TypeTextMode::Direct,
+                press_enter: false,
+                app_name: Some("TextEdit".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert!(mock.recorded_actions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_coordinate_validation_does_not_require_a_display() {
+        let mock = Arc::new(MockBackend::new());
+        mock.displays.lock().unwrap().clear();
+        let server = DeskPilotServer::new(
+            ServerConfig {
+                dry_run: true,
+                disable_failsafe: true,
+                ..ServerConfig::default()
+            },
+            mock.clone(),
+        );
+        let result = server
+            .mouse_action(Parameters(MouseActionParams {
+                action: MouseActionKind::Click,
+                x: 200.0,
+                y: 150.0,
+                end_x: None,
+                end_y: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.is_error, Some(false));
         assert!(mock.recorded_actions().is_empty());
     }
 

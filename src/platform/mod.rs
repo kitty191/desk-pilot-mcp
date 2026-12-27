@@ -284,6 +284,7 @@ pub struct MockBackend {
     pub displays: Mutex<Vec<DisplayInfo>>,
     pub cursor: Mutex<Point>,
     pub frontmost_app: Mutex<Option<AppIdentity>>,
+    pub frontmost_error: Mutex<Option<String>>,
     pub windows: Mutex<Vec<WindowInfo>>,
     pub raw_ui_nodes: Mutex<Vec<RawUiNode>>,
     pub clipboard: Mutex<Option<String>>,
@@ -356,6 +357,7 @@ impl MockBackend {
                 bundle_name: Some("DemoApp".to_string()),
                 bundle_id: Some("com.example.demo".to_string()),
             })),
+            frontmost_error: Mutex::new(None),
             windows: Mutex::new(windows),
             raw_ui_nodes: Mutex::new(raw_ui_nodes),
             clipboard: Mutex::new(Some("original-clipboard".to_string())),
@@ -398,6 +400,9 @@ impl PlatformBackend for MockBackend {
     }
 
     fn get_frontmost_app(&self) -> Result<Option<AppIdentity>, PlatformError> {
+        if let Some(message) = self.frontmost_error.lock().unwrap().clone() {
+            return Err(PlatformError::OsError(message));
+        }
         Ok(self.frontmost_app.lock().unwrap().clone())
     }
 
