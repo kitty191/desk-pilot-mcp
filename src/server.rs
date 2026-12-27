@@ -1828,6 +1828,9 @@ impl ServerHandler for DeskPilotServer {
 mod p2_tests;
 
 #[cfg(test)]
+mod reliability_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::platform::{AppIdentity, MockBackend, RecordedAction};
