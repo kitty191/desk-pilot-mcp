@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            exe: ""
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            exe: ""
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            exe: ""
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            exe: ".exe"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Test package
+        run: cargo test --locked --all-targets
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test release binary
+        run: node tests/release-smoke.mjs target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}
+
+      - name: Package release archive
+        run: node scripts/package-release.mjs "${{ github.ref_name }}" "${{ matrix.target }}" "target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: node scripts/release-manifest.mjs dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/* --title "desk-pilot-mcp ${{ github.ref_name }}" --generate-notes
