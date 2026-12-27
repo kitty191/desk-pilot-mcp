@@ -1,6 +1,10 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+const DEADLINE: Duration = Duration::from_secs(10);
 
 use serde_json::{Value, json};
 
@@ -20,7 +24,7 @@ const EXPECTED_TOOLS: [&str; 10] = [
 struct McpProcess {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Receiver<std::io::Result<String>>,
     raw_stdout_lines: Vec<String>,
 }
 
@@ -39,7 +43,15 @@ impl McpProcess {
             .expect("failed to spawn desk-pilot-mcp binary");
 
         let stdin = child.stdin.take().expect("child stdin piped");
-        let stdout = BufReader::new(child.stdout.take().expect("child stdout piped"));
+        let reader = BufReader::new(child.stdout.take().expect("child stdout piped"));
+        let (tx, stdout) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in reader.lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
 
         Self {
             child,
@@ -57,13 +69,11 @@ impl McpProcess {
     }
 
     fn read_response(&mut self) -> Value {
-        let mut line = String::new();
-        let bytes = self
+        let trimmed = self
             .stdout
-            .read_line(&mut line)
-            .expect("read JSON-RPC response line from stdout");
-        assert!(bytes > 0, "unexpected EOF on server stdout");
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+            .recv_timeout(DEADLINE)
+            .expect("MCP response timed out or disconnected")
+            .expect("read MCP response");
         self.raw_stdout_lines.push(trimmed.clone());
 
         let parsed: Value = serde_json::from_str(&trimmed)
@@ -80,9 +90,19 @@ impl McpProcess {
         drop(self.stdin.take());
 
         // Drain any remaining lines until EOF and ensure zero non-JSON-RPC noise exists.
-        let mut trailing = String::new();
-        while self.stdout.read_line(&mut trailing).unwrap_or(0) > 0 {
-            let trimmed = trailing.trim_end_matches(['\r', '\n']);
+        let deadline = Instant::now() + DEADLINE;
+        loop {
+            let trailing = match self
+                .stdout
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            {
+                Ok(line) => line.expect("read trailing output"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("server stdout remained open after EOF")
+                }
+            };
+            let trimmed = trailing.as_str();
             if !trimmed.is_empty() {
                 let parsed: Value = serde_json::from_str(trimmed).unwrap_or_else(|err| {
                     panic!(
@@ -95,10 +115,15 @@ impl McpProcess {
                     "trailing stdout line was not JSON-RPC 2.0: {trimmed}"
                 );
             }
-            trailing.clear();
         }
 
-        let status = self.child.wait().expect("wait for child exit");
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "server remained alive after EOF");
+            std::thread::sleep(Duration::from_millis(10));
+        };
         assert!(
             status.success(),
             "desk-pilot-mcp exited abnormally after stdin EOF: {status}"
@@ -107,6 +132,54 @@ impl McpProcess {
             !self.raw_stdout_lines.is_empty(),
             "expected at least one JSON-RPC response on stdout"
         );
+    }
+}
+
+impl Drop for McpProcess {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn stdio_disconnect_in_flight_then_restart() {
+    let mut previous = None;
+    for round in 0..6 {
+        let mut proc = McpProcess::spawn(&["demo"]);
+        initialize_handshake(&mut proc);
+        proc.call_error_code(2, "click_ref", json!({"ref_id":"@e1"}), "no_snapshot");
+        let tree = proc.call_json(3, "get_ui_tree", json!({}));
+        if let Some(old) = previous {
+            proc.call_error_code(
+                4,
+                "click_ref",
+                json!({"ref_id":tree["elements"][0]["ref_id"],"snapshot_id":old}),
+                "snapshot_mismatch",
+            );
+        }
+        previous = Some(tree["snapshot_id"].clone());
+        for id in 5..21 {
+            proc.send(
+                &json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                    "name":"type_text","arguments":{"text":"测".repeat(id)}
+                }}),
+            );
+        }
+        if round % 2 == 0 {
+            let mut pending: BTreeSet<usize> = (5..21).collect();
+            while !pending.is_empty() {
+                let reply = proc.read_response();
+                let id = reply["id"].as_u64().unwrap() as usize;
+                assert!(pending.remove(&id));
+                let result = &reply["result"]["structuredContent"];
+                assert_eq!(result["char_count"], id);
+                assert_eq!(result["dry_run"], true);
+            }
+        }
+        proc.shutdown_and_verify_clean_stdout();
     }
 }
 
