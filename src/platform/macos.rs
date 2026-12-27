@@ -310,6 +310,7 @@ impl RunningAppInfo {
         AppIdentity {
             name: self.localized_name.clone(),
             pid: self.pid,
+            bundle_name: self.bundle_name.clone(),
             bundle_id: self.bundle_id.clone(),
         }
     }
@@ -936,6 +937,9 @@ impl MacOsBackend {
                 false
             };
 
+            let is_stage_manager_thumbnail =
+                !is_frontmost && is_onscreen && looks_like_stage_manager_thumbnail(bounds);
+
             windows.push(WindowInfo {
                 window_id,
                 app_name,
@@ -944,6 +948,7 @@ impl MacOsBackend {
                 bounds,
                 is_minimized: !is_onscreen,
                 is_frontmost,
+                is_stage_manager_thumbnail,
             });
         }
 
@@ -999,6 +1004,7 @@ impl MacOsBackend {
             return Ok(Some(AppIdentity {
                 name: w.app_name.clone(),
                 pid: w.pid,
+                bundle_name: None,
                 bundle_id: None,
             }));
         }
@@ -1009,6 +1015,7 @@ impl MacOsBackend {
             return Ok(Some(AppIdentity {
                 name: w.app_name.clone(),
                 pid: w.pid,
+                bundle_name: None,
                 bundle_id: None,
             }));
         }
@@ -1267,6 +1274,7 @@ impl PlatformBackend for MacOsBackend {
                     return Ok(Some(AppIdentity {
                         name,
                         pid: pid_u32,
+                        bundle_name: None,
                         bundle_id: None,
                     }));
                 }
@@ -1309,10 +1317,24 @@ impl PlatformBackend for MacOsBackend {
             return Ok(Some(AppIdentity {
                 name: owner,
                 pid,
+                bundle_name: None,
                 bundle_id: None,
             }));
         }
         Ok(None)
+    }
+
+    fn is_target_frontmost(&self, target_app: &str) -> Result<bool, PlatformError> {
+        let Some(front) = self.get_frontmost_app()? else {
+            return Ok(false);
+        };
+        if front.matches_query(target_app) {
+            return Ok(true);
+        }
+        if let Some(resolved) = self.find_running_app(target_app)? {
+            return Ok(resolved.pid == front.pid);
+        }
+        Ok(false)
     }
 
     fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError> {
@@ -1549,7 +1571,9 @@ impl PlatformBackend for MacOsBackend {
                     .find(|d| d.bounds().contains(center))
                     .map(|d| d.scale_factor)
                     .unwrap_or(primary.scale_factor);
-                let warning = if looks_like_stage_manager_thumbnail(win.bounds) {
+                let warning = if win.is_stage_manager_thumbnail
+                    || (!win.is_frontmost && looks_like_stage_manager_thumbnail(win.bounds))
+                {
                     Some(format!(
                         "Captured window for '{}' ({:.0}x{:.0} at {:.0},{:.0}) appears to be a minimized macOS Stage Manager left-strip thumbnail. Call `focus_app` first to expand it to full size.",
                         win.app_name,

@@ -285,18 +285,7 @@ impl DeskPilotServer {
         let backend = Arc::clone(&self.backend);
         let target_owned = target.to_string();
         let refocused = tokio::task::spawn_blocking(move || -> Result<bool, String> {
-            let already_front = backend
-                .get_frontmost_app()
-                .ok()
-                .flatten()
-                .is_some_and(|front| {
-                    let q = target_owned.to_lowercase();
-                    front.name.to_lowercase() == q
-                        || front
-                            .bundle_id
-                            .as_deref()
-                            .is_some_and(|b| b.to_lowercase() == q)
-                });
+            let already_front = backend.is_target_frontmost(&target_owned).unwrap_or(false);
             if already_front {
                 return Ok(false);
             }
@@ -1173,6 +1162,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "1Password".to_string(),
             pid: 999,
+            bundle_name: Some("1Password".to_string()),
             bundle_id: Some("com.1password.1password".to_string()),
         });
         let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
@@ -1194,6 +1184,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "Notes".to_string(),
             pid: 100,
+            bundle_name: Some("Notes".to_string()),
             bundle_id: Some("com.apple.Notes".to_string()),
         });
         *mock.cursor.lock().unwrap() = Point::new(0.0, 0.0);
@@ -1230,6 +1221,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "Antigravity".to_string(),
             pid: 9999,
+            bundle_name: Some("Antigravity".to_string()),
             bundle_id: None,
         });
 
@@ -1263,6 +1255,7 @@ mod tests {
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "Antigravity".to_string(),
             pid: 9999,
+            bundle_name: Some("Antigravity".to_string()),
             bundle_id: None,
         });
         let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
@@ -1288,10 +1281,39 @@ mod tests {
             ]
         );
 
+        // When localized "文本编辑" (bundle_name: "TextEdit") is ALREADY frontmost,
+        // passing English `app_name: "TextEdit"` must NOT trigger redundant refocus!
+        mock.actions.lock().unwrap().clear();
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "文本编辑".to_string(),
+            pid: 7769,
+            bundle_name: Some("TextEdit".to_string()),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+        });
+        let no_refocus = server
+            .type_text(Parameters(TypeTextParams {
+                text: "xyz".to_string(),
+                mode: TypeTextMode::Direct,
+                press_enter: false,
+                app_name: Some("TextEdit".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(no_refocus.is_error, Some(false));
+        assert_eq!(
+            mock.recorded_actions(),
+            vec![RecordedAction::TypeTextDirect("xyz".to_string())]
+        );
+        if let ContentBlock::Text(t) = &no_refocus.content[0] {
+            let parsed: serde_json::Value = serde_json::from_str(&t.text).unwrap();
+            assert_eq!(parsed["refocused"], serde_json::json!(false));
+        }
+
         // Localized non-English name with sensitive bundle ID must still be blocked.
         *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
             name: "キーチェーンアクセス".to_string(),
             pid: 7777,
+            bundle_name: Some("Keychain Access".to_string()),
             bundle_id: Some("com.apple.keychainaccess".to_string()),
         });
         let blocked = server

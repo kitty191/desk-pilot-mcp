@@ -36,7 +36,37 @@ pub struct AppIdentity {
     pub name: String,
     pub pid: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_id: Option<String>,
+}
+
+impl AppIdentity {
+    /// Checks whether `query` matches this application's localized name, English `.app` bundle
+    /// name (e.g. `"TextEdit"` for `"文本编辑"`), or bundle identifier (`"com.apple.TextEdit"`).
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        let name_lower = self.name.to_lowercase();
+        if name_lower == q || name_lower.contains(&q) {
+            return true;
+        }
+        if let Some(bname) = &self.bundle_name {
+            let bn = bname.to_lowercase();
+            if bn == q || bn.contains(&q) {
+                return true;
+            }
+        }
+        if let Some(bid) = &self.bundle_id {
+            let bi = bid.to_lowercase();
+            if bi == q || bi.ends_with(&format!(".{q}")) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Visible window metadata returned by `list_windows`.
@@ -49,6 +79,8 @@ pub struct WindowInfo {
     pub bounds: Rect,
     pub is_minimized: bool,
     pub is_frontmost: bool,
+    #[serde(default)]
+    pub is_stage_manager_thumbnail: bool,
 }
 
 /// Mouse button for click actions.
@@ -105,6 +137,14 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn get_cursor_position(&self) -> Result<Point, PlatformError>;
 
     fn get_frontmost_app(&self) -> Result<Option<AppIdentity>, PlatformError>;
+
+    /// Checks whether the application matching `target_app` (localized name, English `.app` name,
+    /// or bundle identifier) is already the active frontmost application.
+    fn is_target_frontmost(&self, target_app: &str) -> Result<bool, PlatformError> {
+        Ok(self
+            .get_frontmost_app()?
+            .is_some_and(|front| front.matches_query(target_app)))
+    }
 
     fn list_windows(&self) -> Result<Vec<WindowInfo>, PlatformError>;
 
@@ -163,11 +203,13 @@ pub trait PlatformBackend: Send + Sync + 'static {
     }
 }
 
-/// Heuristic for detecting a macOS Stage Manager left-edge thumbnail strip window
-/// (tiny shrunk window pinned near x <= 24 with small dimensions).
+/// Heuristic for detecting a macOS Stage Manager left-edge thumbnail strip window.
+///
+/// Handles both single-window thumbnails (`x ≈ 16`) and multi-window stacked thumbnails
+/// (where Stage Manager fans stacked windows out to `x ≈ 32..68` with small thumbnail bounds).
 #[allow(dead_code)]
 pub fn looks_like_stage_manager_thumbnail(bounds: Rect) -> bool {
-    bounds.x <= 24.0 && bounds.width <= 165.0 && bounds.height <= 185.0
+    bounds.x >= -20.0 && bounds.x <= 72.0 && bounds.width <= 200.0 && bounds.height <= 220.0
 }
 
 /// Selects the best onscreen window from front-to-back Z-ordered candidates:
@@ -181,7 +223,7 @@ pub fn select_best_window_index(candidates: &[&WindowInfo]) -> Option<usize> {
         .max_by_key(|(z_idx, w)| {
             (
                 w.is_frontmost,
-                !looks_like_stage_manager_thumbnail(w.bounds),
+                !w.is_stage_manager_thumbnail && !looks_like_stage_manager_thumbnail(w.bounds),
                 (w.bounds.width * w.bounds.height) as i64,
                 std::cmp::Reverse(*z_idx),
             )
@@ -268,6 +310,7 @@ impl MockBackend {
             bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
             is_minimized: false,
             is_frontmost: true,
+            is_stage_manager_thumbnail: false,
         }];
         let raw_ui_nodes = vec![RawUiNode {
             role: "AXWindow".to_string(),
@@ -310,6 +353,7 @@ impl MockBackend {
             frontmost_app: Mutex::new(Some(AppIdentity {
                 name: "DemoApp".to_string(),
                 pid: 4242,
+                bundle_name: Some("DemoApp".to_string()),
                 bundle_id: Some("com.example.demo".to_string()),
             })),
             windows: Mutex::new(windows),
@@ -373,6 +417,7 @@ impl PlatformBackend for MockBackend {
         let identity = AppIdentity {
             name: app_name.to_string(),
             pid: 4242,
+            bundle_name: Some(app_name.to_string()),
             bundle_id: None,
         };
         *self.frontmost_app.lock().unwrap() = Some(identity.clone());
@@ -395,6 +440,7 @@ impl PlatformBackend for MockBackend {
         let identity = AppIdentity {
             name,
             pid,
+            bundle_name: None,
             bundle_id: None,
         };
         *self.frontmost_app.lock().unwrap() = Some(identity.clone());
@@ -564,6 +610,7 @@ mod tests {
             bounds: Rect::new(250.0, 100.0, 586.0, 488.0),
             is_minimized: false,
             is_frontmost: false,
+            is_stage_manager_thumbnail: false,
         };
         let rear_doc = WindowInfo {
             window_id: 201,
@@ -573,16 +620,21 @@ mod tests {
             bounds: Rect::new(221.0, 71.0, 586.0, 488.0),
             is_minimized: false,
             is_frontmost: false,
+            is_stage_manager_thumbnail: false,
         };
         let stage_thumb = WindowInfo {
             window_id: 200,
             app_name: "文本编辑".to_string(),
             pid: 7769,
             title: "Thumb".to_string(),
-            bounds: Rect::new(16.0, 228.0, 78.0, 108.0),
+            bounds: Rect::new(32.0, 666.0, 77.0, 110.0),
             is_minimized: false,
             is_frontmost: false,
+            is_stage_manager_thumbnail: true,
         };
+
+        // Stacked Stage Manager thumbnail (77x110 at x=32, y=666) must be detected.
+        assert!(looks_like_stage_manager_thumbnail(stage_thumb.bounds));
 
         // Same-size tiebreaker must choose earliest Z-order (index 0: 未命名2).
         let same_size = [&front_doc, &rear_doc];
@@ -591,5 +643,18 @@ mod tests {
         // Even if a Stage Manager thumbnail appeared first, full-size window wins.
         let with_thumb = [&stage_thumb, &front_doc, &rear_doc];
         assert_eq!(select_best_window_index(&with_thumb), Some(1));
+
+        // AppIdentity query matching must recognize English bundle_name and bundle_id on localized OS.
+        let localized = AppIdentity {
+            name: "文本编辑".to_string(),
+            pid: 7769,
+            bundle_name: Some("TextEdit".to_string()),
+            bundle_id: Some("com.apple.TextEdit".to_string()),
+        };
+        assert!(localized.matches_query("文本编辑"));
+        assert!(localized.matches_query("TextEdit"));
+        assert!(localized.matches_query("textedit"));
+        assert!(localized.matches_query("com.apple.TextEdit"));
+        assert!(!localized.matches_query("Calculator"));
     }
 }
