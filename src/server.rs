@@ -1,4 +1,5 @@
 mod error;
+mod keyboard;
 
 use error::ToolError;
 use std::io::Cursor;
@@ -346,44 +347,6 @@ impl DeskPilotServer {
             .ok_or_else(|| {
                 ToolError::UnknownState("the frontmost application could not be identified".into())
             })
-    }
-
-    async fn ensure_optional_target_app(
-        &self,
-        app_name: Option<&str>,
-    ) -> Result<(bool, Option<(u32, String)>), ToolError> {
-        let Some(target) = app_name.map(str::trim) else {
-            return Ok((false, None));
-        };
-        if target.is_empty() {
-            return Err(ToolError::Invalid(
-                "app_name must not be blank when specified".into(),
-            ));
-        }
-        check_target_app_allowed(Some(target), None, &self.config)?;
-        if self.config.dry_run {
-            return Ok((false, None));
-        }
-
-        let backend = Arc::clone(&self.backend);
-        let config = Arc::clone(&self.config);
-        let target = target.to_owned();
-        let focused =
-            tokio::task::spawn_blocking(move || -> Result<Option<(u32, String)>, ToolError> {
-                Self::check_cursor(backend.as_ref(), &config)?;
-                if backend.is_target_frontmost(&target)? {
-                    return Ok(None);
-                }
-                let identity = backend.focus_app(&target, false)?;
-                Ok(Some((identity.pid, identity.name)))
-            })
-            .await??;
-        if let Some((pid, ref name)) = focused {
-            self.record_mutation_committed(Some((pid, name.as_str())));
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            return Ok((true, focused));
-        }
-        Ok((false, None))
     }
 
     async fn validate_logical_point(&self, point: Point) -> Result<(), ToolError> {
@@ -1738,18 +1701,10 @@ impl DeskPilotServer {
                 "text must not be empty unless press_enter is true",
             ));
         }
-        let _mutation_guard = self.mutation_lock.lock().await;
-        let (refocused, _focused) = match self
-            .ensure_optional_target_app(params.app_name.as_deref())
-            .await
-        {
+        let prepared = match self.prepare_keyboard(params.app_name.as_deref()).await {
             Ok(v) => v,
             Err(err) => return Ok(Self::tool_err(err)),
         };
-        if let Err(err) = self.enforce_mutation_guardrails().await {
-            return Ok(Self::tool_err(err));
-        }
-
         let use_clipboard = should_use_clipboard(&params.text, params.mode);
         let effective_mode = if use_clipboard { "clipboard" } else { "direct" };
 
@@ -1765,100 +1720,24 @@ impl DeskPilotServer {
             })));
         }
 
-        self.record_mutation_committed(None);
-
-        let mut clipboard_restored = false;
-        if !params.text.is_empty() {
-            if use_clipboard {
-                let backend_backup = Arc::clone(&self.backend);
-                let backup =
-                    tokio::task::spawn_blocking(move || backend_backup.clipboard_get_text())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .flatten();
-
-                let backend_set = Arc::clone(&self.backend);
-                let text_to_paste = params.text.clone();
-                let set_res = tokio::task::spawn_blocking(move || {
-                    backend_set.clipboard_set_text(&text_to_paste)
-                })
-                .await;
-                match set_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Ok(Self::tool_err(err)),
-                    Err(e) => return Ok(Self::tool_err(e)),
-                }
-
-                tokio::time::sleep(Duration::from_millis(30)).await;
-
-                let backend_paste = Arc::clone(&self.backend);
-                let paste_res = tokio::task::spawn_blocking(move || {
-                    let shortcut = backend_paste.paste_shortcut();
-                    backend_paste.press_hotkey(&shortcut)
-                })
-                .await;
-                match paste_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        if let Some(prev) = backup {
-                            let backend_restore = Arc::clone(&self.backend);
-                            let _ = tokio::task::spawn_blocking(move || {
-                                backend_restore.clipboard_set_text(&prev)
-                            })
-                            .await;
-                        }
-                        return Ok(Self::tool_err(err));
-                    }
-                    Err(e) => return Ok(Self::tool_err(e)),
-                }
-
-                tokio::time::sleep(Duration::from_millis(80)).await;
-
-                if let Some(prev) = backup {
-                    let backend_restore = Arc::clone(&self.backend);
-                    if let Ok(Ok(())) = tokio::task::spawn_blocking(move || {
-                        backend_restore.clipboard_set_text(&prev)
-                    })
-                    .await
-                    {
-                        clipboard_restored = true;
-                    }
-                }
-            } else {
-                let backend_type = Arc::clone(&self.backend);
-                let text = params.text.clone();
-                let type_res =
-                    tokio::task::spawn_blocking(move || backend_type.type_text_direct(&text)).await;
-                match type_res {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Ok(Self::tool_err(err)),
-                    Err(e) => return Ok(Self::tool_err(e)),
-                }
-            }
-        }
-
-        if params.press_enter {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            let enter = normalize_hotkey(&["enter".to_string()]).expect("enter is valid");
-            let backend_enter = Arc::clone(&self.backend);
-            let enter_res =
-                tokio::task::spawn_blocking(move || backend_enter.press_hotkey(&enter)).await;
-            match enter_res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => return Ok(Self::tool_err(err)),
-                Err(e) => return Ok(Self::tool_err(e)),
-            }
-        }
-
-        self.record_mutation_committed(None);
+        let char_count = params.text.chars().count();
+        let text = params.text;
+        let (refocused, clipboard_restored) = match self
+            .dispatch_keyboard(prepared, move |input| {
+                input.type_text(&text, use_clipboard, params.press_enter)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return Ok(Self::tool_err(err)),
+        };
         Ok(CallToolResult::structured(json!({
             "dry_run": false,
             "action": "type_text",
             "ok": true,
             "requested_mode": params.mode,
             "effective_mode": effective_mode,
-            "char_count": params.text.chars().count(),
+            "char_count": char_count,
             "press_enter": params.press_enter,
             "clipboard_restored": clipboard_restored,
             "refocused": refocused,
@@ -1885,18 +1764,10 @@ impl DeskPilotServer {
             Err(err) => return Ok(Self::tool_err(err)),
         };
 
-        let _mutation_guard = self.mutation_lock.lock().await;
-        let (refocused, _focused) = match self
-            .ensure_optional_target_app(params.app_name.as_deref())
-            .await
-        {
+        let prepared = match self.prepare_keyboard(params.app_name.as_deref()).await {
             Ok(v) => v,
             Err(err) => return Ok(Self::tool_err(err)),
         };
-        if let Err(err) = self.enforce_mutation_guardrails().await {
-            return Ok(Self::tool_err(err));
-        }
-
         if self.config.dry_run {
             return Ok(CallToolResult::structured(json!({
                 "dry_run": true,
@@ -1906,22 +1777,23 @@ impl DeskPilotServer {
             })));
         }
 
-        self.record_mutation_committed(None);
-        let backend = Arc::clone(&self.backend);
         let canonical = normalized.canonical.clone();
-        let result = tokio::task::spawn_blocking(move || backend.press_hotkey(&normalized)).await;
-        self.record_mutation_committed(None);
-
-        match result {
-            Ok(Ok(())) => Ok(CallToolResult::structured(json!({
+        match self
+            .dispatch_keyboard(prepared, move |input| {
+                input.check()?;
+                input.backend.press_hotkey(&normalized)?;
+                Ok(())
+            })
+            .await
+        {
+            Ok((refocused, ())) => Ok(CallToolResult::structured(json!({
                 "dry_run": false,
                 "action": "press_hotkey",
                 "ok": true,
                 "keys": canonical,
                 "refocused": refocused,
             }))),
-            Ok(Err(err)) => Ok(Self::tool_err(err)),
-            Err(join_err) => Ok(Self::tool_err(join_err)),
+            Err(err) => Ok(Self::tool_err(err)),
         }
     }
 }

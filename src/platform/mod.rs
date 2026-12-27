@@ -166,6 +166,10 @@ pub trait PlatformBackend: Send + Sync + 'static {
 
     fn check_permissions(&self) -> PermissionStatus;
 
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
     fn get_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError>;
 
     fn get_cursor_position(&self) -> Result<Point, PlatformError>;
@@ -246,11 +250,17 @@ pub trait PlatformBackend: Send + Sync + 'static {
 
     fn scroll(&self, x: f64, y: f64, delta_x: i32, delta_y: i32) -> Result<(), PlatformError>;
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError>;
+    /// Consume one character immediately before emitting its event. Never prefetch.
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError>;
 
     fn press_hotkey(&self, hotkey: &NormalizedHotkey) -> Result<(), PlatformError>;
 
+    /// None means an empty clipboard. Return an error for unrepresentable contents.
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError>;
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("clipboard clear".into()))
+    }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError>;
 
@@ -381,6 +391,13 @@ impl MockPlatformError {
 #[derive(Default)]
 #[allow(dead_code)]
 pub struct MockHooks {
+    pub on_clipboard_set: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_direct_input: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub on_character: VecDeque<Box<dyn FnOnce() + Send>>,
+    pub clipboard_read_error: Option<MockPlatformError>,
+    pub clipboard_write_error: Option<MockPlatformError>,
+    pub hotkey_error: Option<MockPlatformError>,
+    pub input_error: Option<MockPlatformError>,
     pub on_read_ui_tree: VecDeque<Box<dyn FnOnce() + Send>>,
     pub on_verify_ui_tree: VecDeque<Box<dyn FnOnce() + Send>>,
     pub on_mouse_click: VecDeque<Box<dyn FnOnce() + Send>>,
@@ -923,15 +940,45 @@ impl PlatformBackend for MockBackend {
         Ok(())
     }
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError> {
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError> {
+        let mut text = String::new();
+        for ch in chars {
+            text.push(ch);
+            let hook = self.hooks.lock().unwrap().on_character.pop_front();
+            if let Some(cb) = hook {
+                cb();
+            }
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        let hook = self.hooks.lock().unwrap().on_direct_input.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         self.actions
             .lock()
             .unwrap()
-            .push(RecordedAction::TypeTextDirect(text.to_string()));
+            .push(RecordedAction::TypeTextDirect(text));
+        Ok(())
+    }
+
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().input_error.take() {
+            return Err(err.into_platform_error());
+        }
+        Ok(())
+    }
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        *self.clipboard.lock().unwrap() = None;
         Ok(())
     }
 
     fn press_hotkey(&self, hotkey: &NormalizedHotkey) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().hotkey_error.take() {
+            return Err(err.into_platform_error());
+        }
         self.actions
             .lock()
             .unwrap()
@@ -940,15 +987,25 @@ impl PlatformBackend for MockBackend {
     }
 
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().clipboard_read_error.take() {
+            return Err(err.into_platform_error());
+        }
         Ok(self.clipboard.lock().unwrap().clone())
     }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError> {
+        if let Some(err) = self.hooks.lock().unwrap().clipboard_write_error.take() {
+            return Err(err.into_platform_error());
+        }
         *self.clipboard.lock().unwrap() = Some(text.to_string());
         self.actions
             .lock()
             .unwrap()
             .push(RecordedAction::ClipboardSet(text.to_string()));
+        let hook = self.hooks.lock().unwrap().on_clipboard_set.pop_front();
+        if let Some(cb) = hook {
+            cb();
+        }
         Ok(())
     }
 }

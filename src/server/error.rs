@@ -22,6 +22,10 @@ pub(super) enum ToolError {
     Reference(#[from] UiTreeError),
     #[error("Safety check failed because {0}")]
     UnknownState(String),
+    #[error("The clipboard changed during input. Any new contents were left alone.")]
+    ClipboardChanged,
+    #[error("Could not verify or restore the original clipboard. Input may have been sent.")]
+    ClipboardRestore,
     #[error("Task execution failed: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("Image encoding failed: {0}")]
@@ -98,6 +102,14 @@ impl ToolError {
             Self::UnknownState(_) => (
                 "safety_state_unknown",
                 "Stop input. Check the cursor and active app with get_system_info.",
+            ),
+            Self::ClipboardChanged => (
+                "clipboard_changed",
+                "Stop. Inspect the target and clipboard before any further input.",
+            ),
+            Self::ClipboardRestore => (
+                "clipboard_restore_failed",
+                "Stop. Check the clipboard for temporary text and verify the target. Do not repeat input automatically.",
             ),
             Self::Platform(PlatformError::PermissionDenied(_)) => (
                 "permission_denied",

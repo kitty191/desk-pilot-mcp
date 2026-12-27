@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -874,7 +873,7 @@ fn match_running_apps(apps: &[RunningAppInfo], q_lower: &str) -> Option<AppIdent
 }
 
 /// Native macOS backend powered by CoreGraphics, ApplicationServices (`AXUIElement`),
-/// AppKit (`NSWorkspace` / `NSRunningApplication`), `arboard` + `pbcopy`/`pbpaste` fallback,
+/// AppKit (`NSWorkspace` / `NSRunningApplication`), `NSPasteboard` and `arboard`,
 /// and macOS built-in `/usr/sbin/screencapture`.
 #[derive(Debug, Default)]
 pub struct MacOsBackend;
@@ -1954,9 +1953,9 @@ impl PlatformBackend for MacOsBackend {
         Ok(())
     }
 
-    fn type_text_direct(&self, text: &str) -> Result<(), PlatformError> {
+    fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError> {
         self.require_accessibility()?;
-        for ch in text.chars() {
+        for ch in chars {
             self.post_unicode_char(ch)?;
             thread::sleep(Duration::from_millis(3));
         }
@@ -1984,54 +1983,47 @@ impl PlatformBackend for MacOsBackend {
         self.post_keycode(keycode, flags)
     }
 
+    fn check_keyboard_access(&self) -> Result<(), PlatformError> {
+        self.require_accessibility()
+    }
+
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError> {
-        if let Ok(mut cb) = arboard::Clipboard::new() {
-            match cb.get_text() {
-                Ok(text) => return Ok(Some(text)),
-                Err(arboard::Error::ContentNotAvailable) => return Ok(None),
-                Err(_) => {}
+        // An image-only pasteboard and an empty pasteboard both lack a text type.
+        // Only the latter can safely be restored by clearing it.
+        let _pool = AutoreleasePool::push();
+        let board =
+            unsafe { msg_send_0_id(objc_class(c"NSPasteboard"), objc_sel(c"generalPasteboard")) };
+        let items = unsafe { msg_send_0_id(board, objc_sel(c"pasteboardItems")) };
+        if items.is_null() {
+            return Err(PlatformError::OsError(
+                "Cannot inspect clipboard items".into(),
+            ));
+        }
+        match unsafe { msg_send_0_isize(items, objc_sel(c"count")) } {
+            0 => return Ok(None),
+            1 => {}
+            _ => {
+                return Err(PlatformError::OsError(
+                    "Multiple clipboard items cannot be restored as text".into(),
+                ));
             }
         }
-        let output = Command::new("/usr/bin/pbpaste")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| PlatformError::OsError(format!("pbpaste failed: {e}")))?;
-        if output.status.success() {
-            Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()))
-        } else {
-            Ok(None)
-        }
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .map(Some)
+            .map_err(|_| PlatformError::OsError("Cannot back up clipboard contents as text".into()))
     }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError> {
-        if let Ok(mut cb) = arboard::Clipboard::new()
-            && cb.set_text(text.to_string()).is_ok()
-        {
-            return Ok(());
-        }
-        let mut child = Command::new("/usr/bin/pbcopy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| PlatformError::OsError(format!("pbcopy failed to spawn: {e}")))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| PlatformError::OsError(format!("pbcopy write failed: {e}")))?;
-        }
-        let status = child
-            .wait()
-            .map_err(|e| PlatformError::OsError(format!("pbcopy wait failed: {e}")))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(PlatformError::OsError(format!(
-                "pbcopy exited with status {status}"
-            )))
-        }
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text))
+            .map_err(|_| PlatformError::OsError("Cannot write clipboard text".into()))
+    }
+
+    fn clipboard_clear(&self) -> Result<(), PlatformError> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.clear())
+            .map_err(|_| PlatformError::OsError("Cannot clear temporary clipboard text".into()))
     }
 }
 

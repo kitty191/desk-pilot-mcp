@@ -122,7 +122,10 @@ impl PlatformBackend for FallbackBackend {
         Err(self.unsupported("scroll"))
     }
 
-    fn type_text_direct(&self, _text: &str) -> Result<(), PlatformError> {
+    fn type_text_direct(
+        &self,
+        _chars: &mut dyn Iterator<Item = char>,
+    ) -> Result<(), PlatformError> {
         Err(self.unsupported("type_text"))
     }
 
