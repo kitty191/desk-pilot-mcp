@@ -7,9 +7,9 @@
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange.svg)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-rmcp%203.x-green.svg)](https://modelcontextprotocol.io/)
 
-A fast, single-binary, zero-external-runtime-dependency **Rust Computer Use MCP Server** with native macOS Accessibility UI tree inspection, Retina-aligned logical coordinates, lossless CJK/Unicode input, and deterministic safety guardrails.
+A fast, single-binary, zero-external-runtime-dependency **Rust Computer Use MCP Server** with native macOS Accessibility UI tree inspection, Retina-aligned logical coordinates, reliable CJK/Unicode input, and deterministic safety guardrails.
 
-Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness**. Client-specific end-to-end verification is tracked in the [compatibility matrix](./docs/client-compatibility.md).
+Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness**. Client-specific end-to-end verification is tracked in the [compatibility matrix](./docs/client-compatibility.md). The cross-client response and recovery contract is documented in [tool-contract.md](./docs/tool-contract.md).
 
 ---
 
@@ -18,8 +18,8 @@ Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity*
 | Pain Point in Existing Tools | How `desk-pilot-mcp` Solves It |
 | :--- | :--- |
 | **Retina 2x Click Drift** | Every coordinate accepted or returned is strictly **OS 1x Logical Points**. `take_screenshot` downscales physical captures to `--max-image-width` (default `1280px`) JPEG/PNG and attaches exact logical screen bounds so models never guess Retina scaling. |
-| **Slow, Fragile Pixel Guessing** | **Dual-Engine Design**: `get_ui_tree` traverses native macOS `AXUIElement` controls, strips layout containers and hidden elements, and assigns short session refs (`@e1`, `@e2`, …). `click_ref("@e5")` clicks exact control centers 10x faster with zero pixel error. |
-| **Garbled Chinese / IME / Emoji Input** | `type_text` (`mode: "auto"`) detects CJK, Emoji, or multiline text and executes a lossless **backup clipboard → write → wait 30ms → `Cmd+V` → wait 80ms → restore clipboard** pipeline. |
+| **Slow, Fragile Pixel Guessing** | **Dual-Engine Design**: `get_ui_tree` traverses native macOS `AXUIElement` controls, strips layout containers and hidden elements, and assigns short session refs (`@e1`, `@e2`, …). `click_ref("@e5")` targets the cached control center without pixel guessing. |
+| **Garbled Chinese / IME / Emoji Input** | `type_text` (`mode: "auto"`) detects CJK, Emoji, or multiline text and uses a **backup clipboard → write → wait 30ms → `Cmd+V` → wait 80ms → best-effort restore** pipeline. |
 | **Runaway Automation Risks** | **Deterministic Safety Guardrails**: blocks input whenever sensitive apps (`Keychain Access` / `钥匙串访问`, `1Password`, `Bitwarden`, `Passwords` / `密码`) are frontmost, enforces a **top-left corner `(0..5, 0..5)` physical failsafe**, validates display bounds, applies cooldown/burst rate limiting, and supports `--dry-run`. |
 | **CC Switch / Client Healthcheck Failures** | Strict **stdout zero-pollution**: all tracing logs go exclusively to `stderr` (`RUST_LOG`, default `warn`). Supports full `initialize` → `notifications/initialized` → `ping` → `tools/list` → `tools/call` lifecycle out of the box. |
 | **Heavy Runtime Setup** | Compiles to a single self-contained native Rust binary — no Python, Node.js, Playwright, or Electron runtime required. |
@@ -112,6 +112,7 @@ desk-pilot-mcp [OPTIONS] [COMMAND]
 
 Commands:
   serve     Start the MCP server over stdio (default when omitted)
+  demo      Test MCP calls and images with an isolated, synthetic desktop
   doctor    Check OS permissions, displays, Retina scaling, and host readiness
   version   Print version and exit
 
@@ -137,14 +138,16 @@ Serve Options:
 | `take_screenshot` | Read-only | `app_name?`, `region?` (`{x,y,w,h}`), `max_width?`, `format?` (`jpeg`/`png`) | Captures primary screen, region, or app window; returns MCP `image` block + logical coordinate metadata. |
 | `mouse_action` | Action | `action` (`move`/`click`/`double_click`/`right_click`/`drag`), `x`, `y`, `end_x?`, `end_y?` | Executes mouse operations in OS 1x logical screen points with display bounds checking. |
 | `scroll` | Action | `x`, `y`, `delta_x`, `delta_y` | Moves cursor to logical `(x, y)` and smoothly scrolls by pixel deltas. |
-| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?`, `app_name?` | Inputs UTF-8 text (optionally ensuring `app_name` is frontmost first); `auto` uses lossless clipboard paste + restore for CJK, Emoji, and multiline strings. |
-| `press_hotkey` | Action | `keys: string[]`, `app_name?` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`), optionally ensuring `app_name` is frontmost first. Rejects invalid keys. |
+| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?`, `app_name?` | Inputs UTF-8 text (optionally attempting to focus `app_name` first); `auto` uses clipboard paste for CJK, Emoji, and multiline strings and reports restoration status. |
+| `press_hotkey` | Action | `keys: string[]`, `app_name?` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`), optionally attempting to focus `app_name` first. Rejects invalid keys. |
 
 ---
 
 ## Client Setup Guides
 
 Replace `/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp` with the actual absolute path on your machine.
+
+**First run** — use a separate server name and replace `["serve"]` with `["demo"]` in the examples. Demo uses a static synthetic desktop and only plans input. Normal `serve --dry-run` can still read real windows, UI trees and screenshots. See [isolated checks](./docs/client-compatibility.md).
 
 ### CC Switch
 
@@ -209,16 +212,15 @@ args = ["serve"]
 
 ### DeepSeek Harness
 
-DSH loads external MCP servers through its `@deepseek-ai/dsh-mcp-client` plugin and a Cordis patch. This differs from clients that read a top-level `mcpServers` object. The repository includes a dry-run patch at [`examples/dsh.cordis.patch.yml`](./examples/dsh.cordis.patch.yml).
+With the npm DSH CLI installed, run the [isolated check](./docs/client-compatibility.md) to exercise the bundled MCP client without changing any profile.
 
-1. Install a DSH-compatible version of `@deepseek-ai/dsh-mcp-client` into the profile you use, for example `dsh plugin --profile web add @deepseek-ai/dsh-mcp-client`.
-2. Replace the `command` value in the example patch with the absolute path to the built `desk-pilot-mcp` executable.
-3. Start the matching profile with the patch, for example `dsh web --patch /ABSOLUTE/PATH/TO/desk-pilot-mcp/examples/dsh.cordis.patch.yml`.
-4. Confirm the tools appear with the `mcp__desk_pilot__` prefix. The example enables `--dry-run` so input tools only report planned actions.
+To try the integration inside DSH, copy the [Cordis patch](./examples/dsh.cordis.patch.yml) to a temporary directory and set `command` to the absolute path of the newly built binary. Check that your profile provides the [DSH MCP client](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) and that the example server name is unused.
 
-For persistent setup, merge the patch row into the profile's existing `cordis.patch.yml`. Do not overwrite an existing patch file. DSH configures MCP servers as profile plugins, so the JSON `mcpServers` examples above apply to the other listed clients, not directly to DSH.
+```sh
+dsh web --patch /absolute/path/to/copied.cordis.patch.yml
+```
 
-The DSH integration has not yet completed the repository's client-by-client acceptance checklist. See the [compatibility matrix](./docs/client-compatibility.md). See [DSH MCP client configuration](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) for upstream fields and behavior.
+This launches the web profile and may refresh generated DSH files. Omit `--patch` on the next launch to drop the overlay. The example's `mcp__desk_pilot_demo__` tools use only the synthetic desktop.
 
 ---
 

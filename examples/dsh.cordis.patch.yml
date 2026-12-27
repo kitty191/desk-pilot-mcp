@@ -1,9 +1,9 @@
 - insert:
-    - id: mcp-desk-pilot
+    - id: mcp-desk-pilot-demo
       name: '@deepseek-ai/dsh-mcp-client'
       config:
-        serverName: desk_pilot
+        serverName: desk_pilot_demo
         transport: stdio
         command: /ABSOLUTE/PATH/TO/desk-pilot-mcp
-        args: ['serve', '--dry-run']
+        args: ['demo']
         env: {}

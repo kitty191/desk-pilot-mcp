@@ -18,25 +18,38 @@ This page tracks what has been verified for `desk-pilot-mcp` across MCP clients.
 
 ## Compatibility matrix / 兼容性矩阵
 
-| Client / 客户端 | Setup example / 配置示例 | Protocol smoke test / 协议冒烟 | Screenshot image / 截图图像 | macOS live actions / macOS 实际操作 |
-|---|---:|---:|---:|---:|
-| DeepSeek Harness (DSH) | Documented / 已提供 | Not verified / 未验证 | Not verified / 未验证 | Not verified / 未验证 |
-| Antigravity | Documented / 已提供 | Not verified / 未验证 | Not verified / 未验证 | Not verified / 未验证 |
-| OpenAI Codex | Documented / 已提供 | Partial / 部分验证 | Not verified / 未验证 | Not verified / 未验证 |
-| Claude Code | Documented / 已提供 | Not verified / 未验证 | Not verified / 未验证 | Not verified / 未验证 |
-| Generic MCP stdio client | N/A | Verified by repository E2E tests / 仓库端到端测试已验证 | Covered by server unit test, client rendering not verified / 服务端单测覆盖，客户端显示未验证 | Not verified by client / 未做客户端实测 |
+The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract documented in [tool-contract.md](./tool-contract.md). Agent vision and live desktop actions remain unverified for every row.
 
-“Verified / 已验证” requires a recorded client version, OS version, server revision, test result, and any observed limitations. Do not promote a client row based only on a successful handshake or a configuration snippet.
+下表记录 2026-12-27 在 macOS 26.5.2 上通过 stdio 观察到的 P0 基线。P1 新增的结构化返回值和错误恢复契约见[工具契约](./tool-contract.md)。图像传输成功仅说明客户端收到了数据，各行都还需单独验证模型识图与真实桌面操作。
 
-某项标记为“已验证”时，必须记录客户端版本、操作系统版本、服务端 revision、测试结果和限制。仅握手成功或存在配置片段不足以将客户端标记为已验证。
+| Client / 客户端 | Discovery / 工具发现 | Demo calls / 模拟调用 | Images / 图片传输 |
+|---|---|---|---|
+| DeepSeek Harness 0.3.0-rc.5, MCP bridge | 10/10 | 10/10, restart / 重启通过 | PNG + JPEG |
+| Antigravity CLI 1.6.3 | 10/10 | Login required / 临时会话要求登录 | Untested / 未测 |
+| Codex CLI 0.180.0, app-server | 10/10 | 10/10, restart / 重启通过 | PNG + JPEG |
+| Claude Code 2.1.358 | 10/10 | Connection check only / 仅连接检查 | Untested / 未测 |
+| Rust stdio E2E | 10/10 | 10/10, restart / 重启通过 | PNG + JPEG decoded / 已解码 |
 
-The DSH patch is valid YAML and was accepted by the DSH 0.3.0-rc.5 profile composition command. This validates patch parsing only. The MCP child startup, tool registration, screenshot delivery, and live actions remain unverified.
+- DSH registered the tools in its in-memory native registry. Codex used an ephemeral thread in a temporary home. Both returned a useful error for a missing UI snapshot, recovered on the same connection, and delivered byte-identical synthetic images for identical requests. Neither run involved a model turn.
+- Antigravity ACP wrote ten tool schemas to an isolated cache before requesting authentication. Claude Code reported Connected and its stdio tool list contained ten entries. These checks do not establish tool execution.
+- DSH 使用内存工具注册表，Codex 使用临时目录和临时线程。两者都能在缺少 UI 快照的错误后继续调用，且同一请求的模拟图像字节一致。测试没有调用大模型。
+- Antigravity ACP 在要求登录前已写出 10 个工具定义。Claude Code 的连接检查返回了 10 个工具。两者的实际工具调用仍待验证。
 
-DSH patch 已通过 DSH 0.3.0-rc.5 profile composition 命令解析。这只验证了 patch 格式。MCP 子进程启动、工具注册、截图传递和实际桌面操作仍未验证。
+## Isolated checks / 隔离验证
 
-In the connected Codex session, the server's tools were discoverable, `get_system_info` returned structured JSON, and `get_ui_tree` surfaced the expected Accessibility-permission error. That session used a separately installed v0.1.0 binary rather than this checkout's revision. It does not verify screenshot rendering or live actions, so Codex remains partial.
+Run from the repository root. The second check is optional and uses the installed npm DSH CLI's packages. It does not boot a DSH profile, install plugins or write user settings. DSH Desktop launchers and other package versions may have a different module layout.
 
-当前连接的 Codex 会话能够发现服务工具，`get_system_info` 返回了结构化 JSON，`get_ui_tree` 也清楚报告了预期的辅助功能权限错误。但该会话运行的是单独安装的 v0.1.0 二进制，并非本工作区 revision，因此不能视为本次源码的完整验证。截图显示和实际操作仍未验证，所以 Codex 当前标记为部分验证。
+在仓库根目录运行。第二项可选，复用 npm 安装的 DSH CLI 依赖，无需启动 profile、安装插件或写入用户配置。DSH 桌面版启动器或其他版本的依赖布局可能不同。
+
+```sh
+cargo test --locked --test mcp_stdio_e2e stdio_demo_client_smoke
+cargo build --locked
+node tests/dsh-smoke.mjs "$(command -v dsh)" target/debug/desk-pilot-mcp
+```
+
+For a client trial use a unique server name, a temporary configuration and `args = ["demo"]`. Check for `dry_run: true`, `DemoApp` and the demo permission note. The synthetic screen has a white field above an orange button. Its center is (250, 320) in logical points. A planned click leaves the image unchanged. Use a separate, explicitly authorized live session for native checks.
+
+客户端试用请用独立名称、临时配置和 `["demo"]` 参数。确认系统信息包含 `dry_run: true`、`DemoApp` 和演示模式说明。模拟画面上方为白色输入框，下方为橙色按钮，按钮中心逻辑坐标为 (250, 320)。模拟点击不会改变画面。原生操作请在单独授权的真实会话验证。
 
 ## Manual acceptance checklist / 手动验收清单
 
@@ -47,8 +60,8 @@ Run each step for every target client and record pass, fail, or not applicable.
 1. Configure the server using an absolute executable path and start the client from a clean session.
 2. Confirm the server connects and lists all 10 tools with usable argument schemas.
 3. Call `get_system_info` and confirm the response is readable and does not contain protocol noise.
-4. In `--dry-run`, call `mouse_action`, `type_text`, and `press_hotkey`. Confirm planned arguments are returned and no live input is sent.
-5. On macOS with required permissions, call `take_screenshot` and confirm the image is actually visible to the agent, with metadata retained.
+4. In `demo`, call `mouse_action`, `type_text`, and `press_hotkey`. Confirm planned arguments are returned and no live input is sent.
+5. In a separate live macOS session with permission, call `take_screenshot` and confirm the image is actually visible to the agent, with metadata retained.
 6. Call `get_ui_tree`, then `click_ref` for a harmless target in a disposable app. Confirm the target and result.
 7. Trigger a known invalid request and confirm the client surfaces a useful tool error while the MCP session remains usable.
 8. Restart the server and client, then repeat discovery and one tool call.
@@ -56,8 +69,8 @@ Run each step for every target client and record pass, fail, or not applicable.
 1. 使用绝对可执行文件路径配置服务，并从干净会话启动客户端。
 2. 确认连接成功，且 10 个工具和参数 schema 均可用。
 3. 调用 `get_system_info`，确认返回内容可读且 stdout 没有协议外噪声。
-4. 使用 `--dry-run` 调用 `mouse_action`、`type_text` 和 `press_hotkey`。确认返回拟执行参数且没有真实输入。
-5. 在 macOS 并授予所需权限后调用 `take_screenshot`，确认 agent 实际能看到图像并保留元数据。
+4. 使用 `demo` 调用 `mouse_action`、`type_text` 和 `press_hotkey`。确认返回拟执行参数且没有真实输入。
+5. 在单独授权的 macOS 真实会话中调用 `take_screenshot`，确认 agent 实际能看到图像并保留元数据。
 6. 调用 `get_ui_tree`，再对临时应用中的无害目标调用 `click_ref`，确认目标和结果。
 7. 触发已知无效请求，确认客户端展示有用错误且 MCP 会话仍可继续使用。
 8. 重启服务和客户端，再次验证工具发现和一次工具调用。
