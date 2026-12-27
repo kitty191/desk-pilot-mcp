@@ -11,33 +11,118 @@ JSON 文本块和 `structuredContent`。截图结果把 `image` 块放在前面�
 
 1. Call `get_system_info` when the desktop state or display geometry is unknown.
 2. Call `list_windows` to confirm the target. Use `focus_app` only when a focus change is needed.
-3. Call `get_ui_tree`, verify the intended title and role, then use `click_ref` for supported controls.
+3. Call `get_ui_tree`, verify the intended control's role and label, record `snapshot_id` and
+   `ref_id`, then call `click_ref` (passing `snapshot_id` when supported).
 4. Use `take_screenshot` for visual context. Convert image coordinates with `origin_x + image /
    effective_scale_x/y`. If the client cannot render image blocks, use the UI tree or stop.
 5. After every mutation, inspect the returned fields or refresh the UI before another action.
 
 1. 当桌面状态或显示器几何信息未知时，先调用 `get_system_info`。
 2. 用 `list_windows` 确认目标。只有确实需要切换前台时才调用 `focus_app`。
-3. 调用 `get_ui_tree`，核对目标的标题和角色，再优先使用 `click_ref` 操作支持的控件。
+3. 调用 `get_ui_tree`，核对目标控件的角色和标签，记录 `snapshot_id` 和 `ref_id`，再优先使用
+   `click_ref`（建议同时传入 `snapshot_id`）。
 4. 用 `take_screenshot` 获取视觉上下文。按 `origin_x + image / effective_scale_x/y` 换算图像坐标。
    如果客户端不能渲染图片，就使用 UI 树或停止操作，不要猜坐标。
 5. 每次写操作后检查返回值或刷新 UI，再发起下一步动作。
 
-`@eN` refs belong to the most recent UI snapshot. Refresh `get_ui_tree` after focus, navigation,
-layout changes, or a stale reference error. `app_name` is a focus attempt for that action and does
-not promise permanent focus.
+## UI reference lifecycle & verification / UI 引用生命周期与派发前复核
 
-`@eN` 引用只属于最近一次 UI 快照。切换前台、导航、布局变化或引用失效后，必须重新调用
-`get_ui_tree`。`app_name` 只保证尝试为当前动作切换前台，不保证之后一直保持前台。
+- **Session-monotonic refs & opaque `snapshot_id`**: Every `get_ui_tree` call publishes a new
+  opaque `snapshot_id` (unique per server session) and allocates monotonically increasing `@eN`
+  refs across the session. Do not assume snapshots always start at `@e1`. Only the latest snapshot
+  is cached; counters fail explicitly on `u64::MAX` overflow instead of wrapping around.
+- **Backward compatibility for legacy clients**: `snapshot_id` is optional in `click_ref`. Legacy
+  clients that send only `ref_id` continue to work on the active snapshot, while monotonic
+  numbering still rejects stale refs from earlier snapshots in the same session without focusing
+  or clicking a different control.
+- **Re-anchoring after refresh or restart**: After any stale/changed error, focus switch,
+  navigation, layout change, or server restart, call `get_ui_tree` again, re-verify the intended
+  control by role and label, and select the new `ref_id` (and `snapshot_id`) rather than reusing
+  an old number or index. Across a process restart, no cache is inherited (`no_snapshot` before
+  the first read), and an explicit `snapshot_id` from a prior process is rejected with
+  `snapshot_mismatch` even after a fresh read; however, a client that omits `snapshot_id` and
+  replays an old `@eN` *after* reading a new tree in a restarted process can collide numerically
+  with a newly allocated ref, so clients must discard cached refs across restarts and pass
+  `snapshot_id` whenever supported.
+- **Tree limits.** `truncated: true` means the response omitted controls or the underlying
+  scan was incomplete. A deep branch can reach its depth limit while shallower siblings
+  remain visible. Display limits alone allow a verified click. An incomplete identity scan
+  causes live `click_ref` to return `target_changed`. If the problem persists, narrow the
+  visible UI or increase `max_depth` within its supported range before reading again.
+- **Record identity.** Verification compares visible static labels on groups and cells,
+  including multiple columns in a row. A reused button ID cannot override a changed record
+  label. The hit-test checks semantic button subroles and compares supplied row and child
+  labels exactly when a target title is available. For example, `Invoice 1` and `Invoice 10`
+  are distinct. Changes absent from the accessibility tree may remain undetectable.
+- **Pre-dispatch live verification**: On live clicks (`dry_run: false`), after permitted focus
+  recovery and rate-limit waits, `click_ref` performs a bounded internal check without mutating
+  the client-visible ref cache. It confirms the frontmost application/PID, active window
+  (`window_id`, title, containment of the click point, consistency between window-list and AX
+  window bounds within tolerance, and Z-order occlusion), unique target identity across the
+  bounded raw tree (separating display `max_depth` and `max_nodes` from bounded uniqueness
+  scanning, retaining both container identifiers and distinguishing titles/row labels in ancestor
+  context, and rejecting incomplete depth/node traversals), enabled state, visibility, logical
+  bounds (moved controls require refreshing `get_ui_tree` rather than auto-tracking), and macOS
+  accessibility point hit-test where available (rejecting conflicting interactive controls,
+  overlay/window roles such as `AXSheet`/`AXPopover`, unknown roles, missing role/bounds
+  attributes, explicit empty hits, and hit-test API/PID query errors while allowing strictly
+  contained same-PID decorative children such as `AXStaticText`). After the AX walk and hit-test,
+  within the same blocking execution unit, it re-queries the window list to re-verify window ID,
+  Z-order, and geometry, then performs the final failsafe, frontmost application/policy, and
+  snapshot currency checks immediately before the first pointer side effect.
+- **Concurrency ordering**: Mutating tools are serialized, late-returning `get_ui_tree` reads
+  cannot roll back a newer snapshot, and an in-flight `click_ref` re-checks snapshot currency
+  right before `focus_pid` and right before `mouse_click`, aborting with `snapshot_mismatch` if
+  a newer snapshot was published. Because the OS itself can still alter the UI between the final
+  check and HID delivery, verification narrows—rather than eliminates—the OS race window.
+- `app_name` is a focus attempt for that action and does not promise permanent focus.
+
+- **会话单调编号与不透明 `snapshot_id`**：每次 `get_ui_tree` 都会发布新的不透明 `snapshot_id`
+  （不同会话互不相同），并在当前会话内单调递增分配 `@eN` 引用，不再假设每份快照都从 `@e1`
+  开始。缓存仅保留最新一份快照；计数器到达 `u64::MAX` 时显式报错，绝不回绕。
+- **旧客户端兼容**：`click_ref` 的 `snapshot_id` 参数可选。旧客户端只传 `ref_id` 仍可在当前
+  快照上正常点击；同时由于会话内单调递增编号，来自前一份快照的旧 `ref_id` 仍会被直接拒绝，
+  不会聚焦或误点重排后的新控件。
+- **重读与重启后的重新定位**：遇到过期/变化错误、焦点切换、页面跳转、布局变化或服务重启后，
+  必须重新调用 `get_ui_tree`，按控件角色和标签重新确认目标并取新的 `ref_id`（与
+  `snapshot_id`），不要复用旧编号或列表序号。进程重启不会继承缓存（首次读树前返回
+  `no_snapshot`），即使新进程重新读树后，旧进程产生的显式 `snapshot_id` 也会因会话标识不同
+  而被 `snapshot_mismatch` 拒绝；但若客户端省略 `snapshot_id` 并在重启读树后重放旧数字编号，
+  仍可能与新进程新分配的 `@eN` 数值重合，因此客户端应在重启后清空本地引用并尽量传递
+  `snapshot_id`。
+- **树的截断**　`truncated: true` 表示返回内容省略了控件，或底层扫描未完成。某个分支达到
+  深度上限后，仍会列出其他浅层控件。仅展示结果被裁剪时，复核通过的控件仍可点击。若身份
+  扫描不完整，真实 `click_ref` 会返回 `target_changed`。若持续出现该问题，可缩小界面展示范围，
+  或在允许范围内调高 `max_depth` 后重新读树。
+- **记录身份**　复核会比较分组、单元格中的可见静态标签及行内多列信息。即使按钮 ID 不变，
+  记录标签变化也会使旧引用失效。点命中会核对按钮语义子角色。目标有标题且命中返回行或
+  子节点标签时，标签须完整匹配。例如 `Invoice 1` 和 `Invoice 10` 会被区分。无障碍树未暴露的
+  记录变化仍可能无法识别。
+- **派发前实时复核**：真实点击（`dry_run: false`）在许可的自动聚焦与限流等待完成后，会执行
+  有界内部复核（不修改客户端可见快照缓存），核验前台应用/PID、活动窗口（`window_id`、标题、
+  窗口范围是否包含点击点、窗口列表与 AX 窗口边界的一致性及 Z 序遮挡）、有界原始树内的控件唯一
+  身份（展示上限 `max_depth`/`max_nodes` 与有界唯一性扫描解耦，祖先上下文同时保留容器 ID 与
+  标题/行标签，遍历因深度或节点预算未完成时保守拒绝）、启用状态、可见性、逻辑边界（位置移动后
+  拒绝而不自动追踪）以及可用的 macOS 无障碍点命中测试（拒绝冲突交互控件、`AXSheet`/`AXPopover`
+  等遮挡角色、未知容器角色、缺失角色/边界属性的命中、明确空命中及命中 API/PID 查询失败，仅在
+  角色与边界包含证据充分时放行同 PID 装饰子节点如 `AXStaticText`）。在 AX 遍历与点命中之后、
+  同一次阻塞执行单元内，会先重读窗口列表复查窗口 ID/Z 序/几何，再紧贴首次鼠标派发之前执行最终
+  急停、前台应用策略与快照版本终检。
+- **并发顺序**：写操作之间串行执行；慢返回的历史 `get_ui_tree` 不会覆盖较新快照；在途
+  `click_ref` 会在 `focus_pid` 前与 `mouse_click` 前复核快照版本，若已有新快照发布则以
+  `snapshot_mismatch` 中止。操作系统本身仍可能在最后复核完成至 HID 事件送达的极短窗口内改变
+  界面。
+- `app_name` 只保证尝试为当前动作切换前台，不保证之后一直保持前台。
 
 ## Result and error shape / 返回值与错误结构
 
 Mutation successes include `dry_run` and `action`. Live mutations additionally report the action
-result such as `ok`, `clicked`, or `focused`. `type_text` reports whether the clipboard was restored
-with `clipboard_restored`. Restoration is best effort.
+result such as `ok`, `clicked`, or `focused`. `click_ref` also reports `snapshot_id`. `type_text`
+reports whether the clipboard was restored with `clipboard_restored`. Restoration is best effort.
 
 写操作成功结果包含 `dry_run` 和 `action`。真实写操作还会报告 `ok`、`clicked` 或 `focused` 等
-动作结果。`type_text` 用 `clipboard_restored` 报告剪贴板是否已恢复，该恢复是尽力而为。
+动作结果；`click_ref` 同时返回 `snapshot_id`。`type_text` 用 `clipboard_restored` 报告剪贴板
+是否已恢复，该恢复是尽力而为。
 
 Tool-level failures keep the MCP session alive and return an error object with three stable fields.
 
@@ -45,26 +130,43 @@ Tool-level failures keep the MCP session alive and return an error object with t
 
 ```json
 {
-  "code": "snapshot_expired",
+  "code": "snapshot_mismatch",
   "message": "...",
-  "next_step": "Refresh get_ui_tree and select the intended control again."
+  "next_step": "Call get_ui_tree again, verify the target's role and label, and use the matching snapshot_id and ref_id."
 }
 ```
 
-Common codes include `invalid_arguments`, `permission_denied`, `blocked_app`, `failsafe_triggered`,
-`rate_limited`, `out_of_bounds`, `no_snapshot`, `snapshot_expired`, `ref_not_found`,
-`target_not_found`, `unsupported_platform`, and `safety_state_unknown`. Follow `next_step` and do
-not disable policy or retry a mutation blindly.
+Common codes and recovery actions:
 
-常见错误码包括 `invalid_arguments`、`permission_denied`、`blocked_app`、`failsafe_triggered`、
-`rate_limited`、`out_of_bounds`、`no_snapshot`、`snapshot_expired`、`ref_not_found`、
-`target_not_found`、`unsupported_platform` 和 `safety_state_unknown`。应遵循 `next_step`，不要关闭
-安全策略，也不要盲目重试写操作。
+- `no_snapshot`, `invalid_ref`, `ref_not_found`, `snapshot_expired`, `snapshot_mismatch`,
+  `target_changed`: Call `get_ui_tree` again, verify the target's role, label, and window state,
+  and pick a fresh `ref_id` (and `snapshot_id`). Do not blindly fall back to stale coordinates.
+- `element_disabled`: Call `get_ui_tree` again to verify whether the control is enabled, or select
+  a different enabled control.
+- `blocked_app`, `failsafe_triggered`, `safety_state_unknown`: Stop immediately. Do not disable
+  safety policy or bypass protections.
+- `invalid_arguments`, `permission_denied`, `rate_limited`, `out_of_bounds`, `no_displays`,
+  `target_not_found`, `unsupported_platform`, `platform_error`, `internal_error`: Follow
+  `next_step` and inspect current state before repeating any action.
+
+常见错误码与恢复动作：
+
+- `no_snapshot`、`invalid_ref`、`ref_not_found`、`snapshot_expired`、`snapshot_mismatch`、
+  `target_changed`：重新调用 `get_ui_tree`，核对目标角色、标签与窗口状态后选取新 `ref_id`
+  （与 `snapshot_id`），不要在验证失败后盲目改点旧坐标。
+- `element_disabled`：重新调用 `get_ui_tree` 确认控件是否已启用，或改选其他可用控件。
+- `blocked_app`、`failsafe_triggered`、`safety_state_unknown`：立即停止操作，不要尝试关闭或
+  绕过安全护栏。
+- `invalid_arguments`、`permission_denied`、`rate_limited`、`out_of_bounds`、`no_displays`、
+  `target_not_found`、`unsupported_platform`、`platform_error`、`internal_error`：遵循
+  `next_step`，在重复动作前先确认当前状态。
 
 ## Compatibility and migration / 兼容性与迁移
 
 - Unknown object fields are rejected. This catches client-side typos such as `appname`.
 - `max_depth` is `1..=20`, `max_nodes` is `1..=500`, and `clicks` is `1` or `2`.
+- `click_ref.snapshot_id` is optional; when provided, it must be a non-empty opaque ASCII token
+  (`[A-Za-z0-9_-]+`, max 128 bytes) copied verbatim from `get_ui_tree`.
 - A screenshot request cannot specify both `app_name` and `region`.
 - A drag requires both `end_x` and `end_y`. Other actions reject `end_x` or `end_y` instead of
   silently ignoring coordinates.
@@ -73,6 +175,8 @@ not disable policy or retry a mutation blindly.
 
 - 所有对象中的未知字段都会被拒绝，可以发现 `appname` 这类客户端拼写错误。
 - `max_depth` 范围是 `1..=20`，`max_nodes` 范围是 `1..=500`，`clicks` 只能是 `1` 或 `2`。
+- `click_ref.snapshot_id` 为可选字段；若传入，必须是从 `get_ui_tree` 原样复制的非空不透明
+  ASCII 标识（`[A-Za-z0-9_-]+`，不超过 128 字节）。
 - 截图请求不能同时指定 `app_name` 和 `region`。
 - 拖拽必须同时提供 `end_x` 和 `end_y`。其他动作不会静默接受错误的拖拽参数形状。
 - `demo` 使用隔离的模拟桌面，永远不会发送真实输入。`serve --dry-run` 会拦截写操作，但仍可能

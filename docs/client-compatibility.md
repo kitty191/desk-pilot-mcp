@@ -18,9 +18,9 @@ This page tracks what has been verified for `desk-pilot-mcp` across MCP clients.
 
 ## Compatibility matrix / 兼容性矩阵
 
-The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract documented in [tool-contract.md](./tool-contract.md). Agent vision and live desktop actions remain unverified for every row.
+The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract, and P2 adds opaque `snapshot_id` binding, session-monotonic `@eN` refs, and live pre-dispatch target verification documented in [tool-contract.md](./tool-contract.md). P2 protocol behavior is verified on the isolated `demo` desktop via Rust stdio E2E and `tests/dsh-smoke.mjs` across two restarts, while live-dispatch verification branches are verified only with in-memory `MockBackend` unit tests (`dry_run: false`). Native macOS live verification, agent vision, and real desktop actions remain unverified for every row.
 
-下表记录 2026-12-27 在 macOS 26.5.2 上通过 stdio 观察到的 P0 基线。P1 新增的结构化返回值和错误恢复契约见[工具契约](./tool-contract.md)。图像传输成功仅说明客户端收到了数据，各行都还需单独验证模型识图与真实桌面操作。
+下表记录 2026-12-27 在 macOS 26.5.2 上通过 stdio 观察到的 P0 基线。P1 新增的结构化返回值和错误恢复契约，以及 P2 新增的不透明 `snapshot_id`、会话单调 `@eN` 引用与派发前复核见[工具契约](./tool-contract.md)。其中 P2 的协议流程已在隔离 `demo` 桌面上通过 Rust stdio E2E 与 `tests/dsh-smoke.mjs` 两轮重启验证，真实派发分支的复核逻辑仅在内存 `MockBackend`（`dry_run: false`）单元测试下验证；原生 macOS 实机复核、模型识图与真实桌面操作在各行中均仍待单独验证。
 
 | Client / 客户端 | Discovery / 工具发现 | Demo calls / 模拟调用 | Images / 图片传输 |
 |---|---|---|---|
