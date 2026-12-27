@@ -277,7 +277,7 @@ pub enum RecordedAction {
     ClipboardSet(String),
 }
 
-/// Deterministic in-memory mock backend for unit and integration testing across all OSes.
+/// In-memory macOS fixture used by tests and the isolated `demo` command.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub struct MockBackend {
@@ -384,10 +384,13 @@ impl PlatformBackend for MockBackend {
     fn check_permissions(&self) -> PermissionStatus {
         PermissionStatus {
             os: "macos".to_string(),
-            accessibility_granted: true,
-            screen_recording_granted: true,
-            native_backend_available: true,
-            notes: vec!["Mock backend active".to_string()],
+            accessibility_granted: false,
+            screen_recording_granted: false,
+            native_backend_available: false,
+            notes: vec![
+                "Demo mode. All desktop data is synthetic. Host permissions were not queried."
+                    .to_string(),
+            ],
         }
     }
 
@@ -459,6 +462,13 @@ impl PlatformBackend for MockBackend {
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, PlatformError> {
         let active = self.frontmost_app.lock().unwrap().clone();
+        if let Some(name) = app_name
+            && !active.as_ref().is_some_and(|app| app.matches_query(name))
+        {
+            return Err(PlatformError::NotFound(format!(
+                "No demo application matched '{name}'"
+            )));
+        }
         let resolved_name = app_name
             .map(str::to_string)
             .or_else(|| active.as_ref().map(|a| a.name.clone()))
@@ -509,16 +519,38 @@ impl PlatformBackend for MockBackend {
                 )
             }
         };
-        let phys_w = ((lw * scale).round() as u32).clamp(1, 320);
-        let phys_h = ((lh * scale).round() as u32).clamp(1, 240);
-        let img = RgbaImage::from_pixel(phys_w, phys_h, Rgba([32, 64, 128, 255]));
+        // Bound the fixture even for oversized region requests. Draw the controls
+        // at their AX coordinates so clients can compare image and tree results.
+        let density = scale.min(756.0 / lw).min(491.0 / lh);
+        let phys_w = ((lw * density).round() as u32).max(1);
+        let phys_h = ((lh * density).round() as u32).max(1);
+        let mut img = RgbaImage::from_pixel(phys_w, phys_h, Rgba([32, 64, 128, 255]));
+        for root in self.raw_ui_nodes.lock().unwrap().iter() {
+            for node in &root.children {
+                let color = if node.role == "AXButton" {
+                    Rgba([255, 176, 32, 255])
+                } else {
+                    Rgba([255, 255, 255, 255])
+                };
+                let x =
+                    |v: f64| (((v - origin.x) / lw * f64::from(phys_w)).round() as u32).min(phys_w);
+                let y =
+                    |v: f64| (((v - origin.y) / lh * f64::from(phys_h)).round() as u32).min(phys_h);
+                let b = node.bounds;
+                for row in y(b.y)..y(b.y + b.height) {
+                    for col in x(b.x)..x(b.x + b.width) {
+                        img.put_pixel(col, row, color);
+                    }
+                }
+            }
+        }
         Ok(CapturedImage {
             image: DynamicImage::ImageRgba8(img),
             origin,
             logical_width: lw,
             logical_height: lh,
             scale_factor: scale,
-            warning: None,
+            warning: Some("Demo mode. Synthetic image of DemoApp.".to_string()),
         })
     }
 

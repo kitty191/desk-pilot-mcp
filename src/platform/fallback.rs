@@ -49,15 +49,7 @@ impl PlatformBackend for FallbackBackend {
     fn get_displays(&self) -> Result<Vec<DisplayInfo>, PlatformError> {
         // Provide a deterministic virtual display geometry so `--dry-run` coordinate validation
         // and `get_system_info` work cleanly in headless Linux/Windows CI environments.
-        Ok(vec![DisplayInfo {
-            id: 1,
-            x: 0.0,
-            y: 0.0,
-            logical_width: 1920.0,
-            logical_height: 1080.0,
-            scale_factor: 1.0,
-            is_primary: true,
-        }])
+        Ok(vec![DisplayInfo::virtual_display()])
     }
 
     fn get_cursor_position(&self) -> Result<Point, PlatformError> {
