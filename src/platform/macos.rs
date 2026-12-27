@@ -1022,16 +1022,16 @@ impl MacOsBackend {
         })?;
         ax_raise_app_windows(pid);
 
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        let mut retried = false;
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let mut last_retry = Instant::now();
 
         loop {
             if let Ok(Some(front)) = self.get_frontmost_app()
                 && front.pid == pid
             {
                 // If macOS Stage Manager is actively expanding this app's window from the left
-                // thumbnail strip, wait briefly (up to 280ms) for the window bounds to settle.
-                let settle_deadline = Instant::now() + Duration::from_millis(280);
+                // thumbnail strip, wait briefly (up to 350ms) for the window bounds to settle.
+                let settle_deadline = Instant::now() + Duration::from_millis(350);
                 while Instant::now() < settle_deadline {
                     let shrunk = self
                         .query_windows(true)
@@ -1065,8 +1065,8 @@ impl MacOsBackend {
                 )));
             }
 
-            if !retried && deadline.saturating_duration_since(now) < Duration::from_millis(600) {
-                retried = true;
+            if now.saturating_duration_since(last_retry) >= Duration::from_millis(250) {
+                last_retry = now;
                 let _ = ns_activate_running_pid(pid);
                 ax_raise_app_windows(pid);
             }
@@ -1470,7 +1470,7 @@ impl PlatformBackend for MacOsBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let (origin, logical_width, logical_height, fallback_scale) = match target {
+        let (origin, logical_width, logical_height, fallback_scale, warning) = match target {
             ScreenshotTarget::FullScreen => {
                 cmd.arg("-R").arg(format!(
                     "{},{},{},{}",
@@ -1484,6 +1484,7 @@ impl PlatformBackend for MacOsBackend {
                     primary.logical_width,
                     primary.logical_height,
                     primary.scale_factor,
+                    None,
                 )
             }
             ScreenshotTarget::Region(rect) => {
@@ -1500,10 +1501,16 @@ impl PlatformBackend for MacOsBackend {
                     rect.width.round().max(1.0) as i64,
                     rect.height.round().max(1.0) as i64,
                 ));
-                (Point::new(rect.x, rect.y), rect.width, rect.height, scale)
+                (
+                    Point::new(rect.x, rect.y),
+                    rect.width,
+                    rect.height,
+                    scale,
+                    None,
+                )
             }
             ScreenshotTarget::AppWindow { app_name } => {
-                // Resolve via NSWorkspace first so English names like "Calculator" or "TextEdit"
+                // Resolve via live PID lookup first so English names like "Calculator" or "TextEdit"
                 // match localized macOS windows ("计算器" / "文本编辑") by PID.
                 let resolved_pid = self.find_running_app(&app_name)?.map(|a| a.pid);
                 let q = app_name.trim().to_lowercase();
@@ -1542,12 +1549,25 @@ impl PlatformBackend for MacOsBackend {
                     .find(|d| d.bounds().contains(center))
                     .map(|d| d.scale_factor)
                     .unwrap_or(primary.scale_factor);
+                let warning = if looks_like_stage_manager_thumbnail(win.bounds) {
+                    Some(format!(
+                        "Captured window for '{}' ({:.0}x{:.0} at {:.0},{:.0}) appears to be a minimized macOS Stage Manager left-strip thumbnail. Call `focus_app` first to expand it to full size.",
+                        win.app_name,
+                        win.bounds.width,
+                        win.bounds.height,
+                        win.bounds.x,
+                        win.bounds.y
+                    ))
+                } else {
+                    None
+                };
                 cmd.arg("-o").arg("-l").arg(win.window_id.to_string());
                 (
                     Point::new(win.bounds.x, win.bounds.y),
                     win.bounds.width,
                     win.bounds.height,
                     scale,
+                    warning,
                 )
             }
         };
@@ -1584,6 +1604,7 @@ impl PlatformBackend for MacOsBackend {
             logical_width,
             logical_height,
             scale_factor: measured_scale,
+            warning,
         })
     }
 

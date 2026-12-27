@@ -158,9 +158,9 @@ pub struct ScrollParams {
     pub x: f64,
     /// Cursor Y coordinate in OS logical screen points before scrolling.
     pub y: f64,
-    /// Horizontal scroll delta in pixels (positive scrolls left/natural, negative scrolls right).
+    /// Horizontal scroll delta in pixels (e.g. -200 scrolls right, +200 scrolls left). Values are in pixels, not wheel ticks.
     pub delta_x: i32,
-    /// Vertical scroll delta in pixels (positive scrolls up, negative scrolls down).
+    /// Vertical scroll delta in pixels (negative scrolls down, positive scrolls up; e.g. -200 scrolls down ~6 lines, +200 scrolls up). Values are in pixels, not wheel ticks.
     pub delta_y: i32,
 }
 
@@ -721,6 +721,7 @@ impl DeskPilotServer {
                     target_h,
                     captured.scale_factor,
                     format_label,
+                    captured.warning,
                 );
                 Ok((b64, mime, metadata))
             },

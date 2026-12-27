@@ -75,6 +75,7 @@ pub struct CapturedImage {
     pub logical_width: f64,
     pub logical_height: f64,
     pub scale_factor: f64,
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -466,6 +467,7 @@ impl PlatformBackend for MockBackend {
             logical_width: lw,
             logical_height: lh,
             scale_factor: scale,
+            warning: None,
         })
     }
 

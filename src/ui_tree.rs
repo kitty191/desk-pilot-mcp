@@ -122,6 +122,52 @@ pub fn normalize_interactive_role(role: &str, subrole: Option<&str>) -> Option<&
     }
 }
 
+/// Extracts the first meaningful text label inside a subtree (used for SwiftUI / AppKit
+/// `AXOutlineRow` / `AXRow` sidebar items whose visible label lives in a child `AXStaticText`).
+fn find_descendant_label(node: &RawUiNode, max_hops: usize) -> Option<String> {
+    if !node.visible {
+        return None;
+    }
+    if let Some(label) = sanitize_text(node.title.as_deref())
+        .or_else(|| sanitize_text(node.description.as_deref()))
+        .or_else(|| {
+            if matches!(node.role.as_str(), "AXStaticText" | "StaticText") {
+                sanitize_text(node.value.as_deref())
+            } else {
+                None
+            }
+        })
+    {
+        return Some(label);
+    }
+    if max_hops == 0 {
+        return None;
+    }
+    for child in &node.children {
+        if let Some(found) = find_descendant_label(child, max_hops - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Detects interactive sidebar/list rows (e.g. macOS System Settings `AXOutline` → `AXRow`
+/// with subrole `AXOutlineRow`) that carry a visible text label.
+fn classify_interactive_row(node: &RawUiNode) -> Option<(&'static str, String)> {
+    let is_outline_row = node.subrole.as_deref() == Some("AXOutlineRow");
+    let is_row = matches!(node.role.as_str(), "AXRow" | "Row");
+    if !is_outline_row && !is_row {
+        return None;
+    }
+    let label = find_descendant_label(node, 4)?;
+    let role_name = if is_outline_row {
+        "SidebarItem"
+    } else {
+        "ListItem"
+    };
+    Some((role_name, label))
+}
+
 fn sanitize_text(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -196,6 +242,23 @@ fn walk_node(
             role: role.to_string(),
             title,
             value,
+            center: node.bounds.center(),
+            bounds: node.bounds,
+            enabled: node.enabled,
+        });
+    } else if !node.bounds.is_empty()
+        && let Some((row_role, row_label)) = classify_interactive_row(node)
+    {
+        if elements.len() >= max_nodes {
+            *truncated = true;
+            return;
+        }
+        let ref_id = format!("@e{}", elements.len() + 1);
+        elements.push(UiElementRef {
+            ref_id,
+            role: row_role.to_string(),
+            title: Some(row_label),
+            value: None,
             center: node.bounds.center(),
             bounds: node.bounds,
             enabled: node.enabled,
@@ -502,5 +565,44 @@ mod tests {
             cache.resolve_at("@e1", t0 + Duration::from_secs(400), REF_CACHE_TTL),
             Err(UiTreeError::SnapshotExpired { .. })
         ));
+    }
+
+    #[test]
+    fn extracts_swiftui_outline_sidebar_rows_with_descendant_static_text() {
+        let mut static_label = node(
+            "AXStaticText",
+            None,
+            Rect::new(30.0, 120.0, 140.0, 20.0),
+            vec![],
+        );
+        static_label.value = Some("隐私与安全性".to_string());
+
+        let cell = node(
+            "AXCell",
+            None,
+            Rect::new(20.0, 115.0, 180.0, 30.0),
+            vec![static_label],
+        );
+        let mut outline_row = node(
+            "AXRow",
+            None,
+            Rect::new(20.0, 115.0, 180.0, 30.0),
+            vec![cell],
+        );
+        outline_row.subrole = Some("AXOutlineRow".to_string());
+
+        let tree = vec![node(
+            "AXOutline",
+            None,
+            Rect::new(10.0, 50.0, 200.0, 500.0),
+            vec![outline_row],
+        )];
+
+        let snapshot = prune_ui_tree(&tree, "系统设置", 10, Some("通用".to_string()), 8, 150);
+        assert_eq!(snapshot.total_elements, 1);
+        assert_eq!(snapshot.elements[0].ref_id, "@e1");
+        assert_eq!(snapshot.elements[0].role, "SidebarItem");
+        assert_eq!(snapshot.elements[0].title.as_deref(), Some("隐私与安全性"));
+        assert_eq!(snapshot.elements[0].center, Point::new(110.0, 130.0));
     }
 }

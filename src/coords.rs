@@ -127,9 +127,12 @@ pub struct ScreenshotMetadata {
     pub scale_factor: f64,
     pub format: String,
     pub note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl ScreenshotMetadata {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         origin: Point,
         logical_width: f64,
@@ -138,6 +141,7 @@ impl ScreenshotMetadata {
         image_height: u32,
         scale_factor: f64,
         format: impl Into<String>,
+        warning: Option<String>,
     ) -> Self {
         let note = if origin.x == 0.0 && origin.y == 0.0 {
             format!(
@@ -164,6 +168,7 @@ impl ScreenshotMetadata {
             scale_factor,
             format: format.into(),
             note,
+            warning,
         }
     }
 }
