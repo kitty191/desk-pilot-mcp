@@ -9,7 +9,7 @@
 
 高性能、零外部运行依赖的 **Rust Computer Use MCP Server**，原生支持 macOS 无障碍 UI 树、Retina 逻辑坐标对齐、中文/Unicode 无损输入以及确定性安全护栏。
 
-单文件原生二进制，严格遵守 MCP 协议与 `stdio` 零污染铁律，可在 **CC Switch**、**Antigravity**、**Claude Code**、**Codex**、**DeepSeek Harness** 中一键连通变绿。
+提供面向 **CC Switch**、**Antigravity**、**Claude Code**、**Codex** 和 **DeepSeek Harness** 的 `stdio` MCP 配置示例。各客户端的端到端验证状态见[兼容性矩阵](./docs/client-compatibility.md)。
 
 ---
 
@@ -207,20 +207,18 @@ command = "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp"
 args = ["serve"]
 ```
 
-### DeepSeek Harness / 安全演练模式（`--dry-run`）
+### DeepSeek Harness
 
-若希望先在不触发任何真实键鼠事件的情况下验证模型调用流程，只需加上 `--dry-run`：
+DSH 通过 `@deepseek-ai/dsh-mcp-client` 插件和 Cordis patch 加载外部 MCP 服务。这与读取顶层 `mcpServers` 对象的客户端配置方式不同。仓库提供了一个启用 dry-run 的 patch 示例：[`examples/dsh.cordis.patch.yml`](./examples/dsh.cordis.patch.yml)。
 
-```json
-{
-  "mcpServers": {
-    "desk-pilot": {
-      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
-      "args": ["serve", "--dry-run"]
-    }
-  }
-}
-```
+1. 将与当前 DSH 版本兼容的 `@deepseek-ai/dsh-mcp-client` 安装到你使用的 profile，例如 `dsh plugin --profile web add @deepseek-ai/dsh-mcp-client`。
+2. 将示例 patch 中的 `command` 改为编译后 `desk-pilot-mcp` 可执行文件的绝对路径。
+3. 使用 patch 启动对应 profile，例如 `dsh web --patch /ABSOLUTE/PATH/TO/desk-pilot-mcp/examples/dsh.cordis.patch.yml`。
+4. 确认工具以 `mcp__desk_pilot__` 前缀出现。示例启用了 `--dry-run`，输入工具只返回拟执行动作。
+
+若需持久配置，请把 patch 行合并到 profile 已有的 `cordis.patch.yml`，不要覆盖已有文件。DSH 将 MCP 服务作为 profile 插件配置，因此上面的 JSON `mcpServers` 示例适用于其他客户端，不直接适用于 DSH。
+
+DSH 集成目前尚未完成仓库的逐客户端验收清单。状态见[兼容性矩阵](./docs/client-compatibility.md)，字段和行为可参考 [DSH MCP client 配置说明](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)。
 
 ---
 

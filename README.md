@@ -9,7 +9,7 @@
 
 A fast, single-binary, zero-external-runtime-dependency **Rust Computer Use MCP Server** with native macOS Accessibility UI tree inspection, Retina-aligned logical coordinates, lossless CJK/Unicode input, and deterministic safety guardrails.
 
-Built to plug straight into **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness** over clean, zero-pollution MCP `stdio` JSON-RPC 2.0.
+Provides documented `stdio` MCP setup examples for **CC Switch**, **Antigravity**, **Claude Code**, **Codex**, and **DeepSeek Harness**. Client-specific end-to-end verification is tracked in the [compatibility matrix](./docs/client-compatibility.md).
 
 ---
 
@@ -207,20 +207,18 @@ command = "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp"
 args = ["serve"]
 ```
 
-### DeepSeek Harness / Dry-Run Safe Testing
+### DeepSeek Harness
 
-To test safely without sending real mouse/keyboard input:
+DSH loads external MCP servers through its `@deepseek-ai/dsh-mcp-client` plugin and a Cordis patch. This differs from clients that read a top-level `mcpServers` object. The repository includes a dry-run patch at [`examples/dsh.cordis.patch.yml`](./examples/dsh.cordis.patch.yml).
 
-```json
-{
-  "mcpServers": {
-    "desk-pilot": {
-      "command": "/ABSOLUTE/PATH/TO/desk-pilot-mcp/target/release/desk-pilot-mcp",
-      "args": ["serve", "--dry-run"]
-    }
-  }
-}
-```
+1. Install a DSH-compatible version of `@deepseek-ai/dsh-mcp-client` into the profile you use, for example `dsh plugin --profile web add @deepseek-ai/dsh-mcp-client`.
+2. Replace the `command` value in the example patch with the absolute path to the built `desk-pilot-mcp` executable.
+3. Start the matching profile with the patch, for example `dsh web --patch /ABSOLUTE/PATH/TO/desk-pilot-mcp/examples/dsh.cordis.patch.yml`.
+4. Confirm the tools appear with the `mcp__desk_pilot__` prefix. The example enables `--dry-run` so input tools only report planned actions.
+
+For persistent setup, merge the patch row into the profile's existing `cordis.patch.yml`. Do not overwrite an existing patch file. DSH configures MCP servers as profile plugins, so the JSON `mcpServers` examples above apply to the other listed clients, not directly to DSH.
+
+The DSH integration has not yet completed the repository's client-by-client acceptance checklist. See the [compatibility matrix](./docs/client-compatibility.md). See [DSH MCP client configuration](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md) for upstream fields and behavior.
 
 ---
 
