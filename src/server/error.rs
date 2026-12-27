@@ -1,0 +1,114 @@
+//! Stable recovery instructions shared by structured and text-only MCP clients.
+use rmcp::model::CallToolResult;
+use serde_json::json;
+use thiserror::Error;
+
+use crate::coords::CoordError;
+use crate::platform::PlatformError;
+use crate::safety::SafetyError;
+use crate::ui_tree::UiTreeError;
+
+#[derive(Debug, Error)]
+pub(super) enum ToolError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Platform(#[from] PlatformError),
+    #[error(transparent)]
+    Safety(#[from] SafetyError),
+    #[error(transparent)]
+    Coordinates(#[from] CoordError),
+    #[error(transparent)]
+    Reference(#[from] UiTreeError),
+    #[error("Safety check failed because {0}")]
+    UnknownState(String),
+    #[error("Task execution failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
+    #[error("Image encoding failed: {0}")]
+    Image(#[from] image::ImageError),
+    #[error("Serialization failed: {0}")]
+    Serialization(#[from] serde_json::Error),
+}
+
+impl ToolError {
+    pub(super) fn result(self) -> CallToolResult {
+        // Never infer recovery from localized backend messages or retry a write automatically.
+        let (code, next_step) = match &self {
+            Self::Invalid(_)
+            | Self::Safety(SafetyError::InvalidHotkey(_))
+            | Self::Coordinates(
+                CoordError::InvalidDimensions { .. } | CoordError::NonFinite { .. },
+            ) => (
+                "invalid_arguments",
+                "Check the tool schema and correct the arguments.",
+            ),
+            Self::Coordinates(CoordError::NoDisplays) => (
+                "no_displays",
+                "Check for an active display with get_system_info.",
+            ),
+            Self::Coordinates(
+                CoordError::OutOfBounds { .. } | CoordError::RegionOutOfBounds { .. },
+            ) => (
+                "out_of_bounds",
+                "Check get_system_info and use global logical points within a display.",
+            ),
+            Self::Reference(UiTreeError::InvalidRefFormat(_)) => {
+                ("invalid_ref", "Copy an exact ref_id from get_ui_tree.")
+            }
+            Self::Reference(UiTreeError::NoSnapshot) => (
+                "no_snapshot",
+                "Call get_ui_tree for the intended app before click_ref.",
+            ),
+            Self::Reference(UiTreeError::RefNotFound { .. }) => (
+                "ref_not_found",
+                "Refresh get_ui_tree and select the intended control again.",
+            ),
+            Self::Reference(UiTreeError::SnapshotExpired { .. }) => (
+                "snapshot_expired",
+                "Refresh get_ui_tree and select the intended control again.",
+            ),
+            Self::Safety(SafetyError::BlockedApp { .. }) => {
+                ("blocked_app", "Stop. The application is blocked by policy.")
+            }
+            Self::Safety(SafetyError::FailsafeTriggered { .. }) => (
+                "failsafe_triggered",
+                "Stop and wait for the user to resume control.",
+            ),
+            Self::Safety(SafetyError::RateLimitExceeded { .. }) => (
+                "rate_limited",
+                "Wait for the rate limit window to pass and check the target again.",
+            ),
+            Self::UnknownState(_) => (
+                "safety_state_unknown",
+                "Stop input. Check the cursor and active app with get_system_info.",
+            ),
+            Self::Platform(PlatformError::PermissionDenied(_)) => (
+                "permission_denied",
+                "Check get_system_info and ask the user to review host permissions.",
+            ),
+            Self::Platform(PlatformError::NotFound(_)) => (
+                "target_not_found",
+                "Use list_windows to check the app name and window visibility.",
+            ),
+            Self::Platform(PlatformError::Unsupported(_)) => (
+                "unsupported_platform",
+                "Check get_system_info for native backend availability. Use demo for testing.",
+            ),
+            Self::Platform(PlatformError::OsError(_)) => (
+                "platform_error",
+                "Inspect the current UI and permissions before any further input.",
+            ),
+            Self::Image(_) => (
+                "image_encoding_failed",
+                "Try a smaller region or another image format.",
+            ),
+            Self::Task(_) | Self::Serialization(_) => (
+                "internal_error",
+                "Inspect the current state before repeating any action.",
+            ),
+        };
+        CallToolResult::structured_error(json!({
+            "code": code, "message": self.to_string(), "next_step": next_step
+        }))
+    }
+}

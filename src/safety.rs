@@ -29,7 +29,7 @@ pub const DEFAULT_SENSITIVE_BUNDLE_IDS: &[&str] = &[
 #[derive(Debug, Error, PartialEq)]
 pub enum SafetyError {
     #[error(
-        "Blocked by safety policy: {context} '{app_name}' matches blocked rule '{matched_rule}'. Use --allow-sensitive only if you explicitly want to permit sensitive apps."
+        "Blocked by safety policy: {context} '{app_name}' matches blocked rule '{matched_rule}'."
     )]
     BlockedApp {
         context: &'static str,
@@ -37,9 +37,7 @@ pub enum SafetyError {
         matched_rule: String,
     },
 
-    #[error(
-        "Failsafe triggered: cursor in top-left corner ({x:.1}, {y:.1}). Move cursor away from (0..5, 0..5) or start with --disable-failsafe."
-    )]
+    #[error("Failsafe triggered: cursor in top-left corner ({x:.1}, {y:.1}).")]
     FailsafeTriggered { x: f64, y: f64 },
 
     #[error(
