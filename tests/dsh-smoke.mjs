@@ -34,6 +34,7 @@ try {
     startupTimeoutMs: 15000, failOnStartupError: true,
   }, [])
 
+  let previousRunSnapshotId = null
   for (let run = 1; run <= 2; run++) {
     const instance = host.mount(config)
     try {
@@ -56,10 +57,40 @@ try {
       assert.equal(info.frontmost_app.name, 'DemoApp')
       await assert.rejects(call('click_ref', { ref_id: '@e1' }), /get_ui_tree/)
       const { windows } = await read('list_windows')
-      const tree = await read('get_ui_tree', { app_name: 'DemoApp' })
-      assert.equal(tree.pid, windows[0].pid)
+      const tree1 = await read('get_ui_tree', { app_name: 'DemoApp' })
+      assert.equal(tree1.pid, windows[0].pid)
+      assert(typeof tree1.snapshot_id === 'string' && tree1.snapshot_id.length > 0)
+      const submit1 = tree1.elements.find(el => el.title === 'Submit')
+      assert(submit1, 'Submit button missing from snapshot 1')
+      if (previousRunSnapshotId) {
+        await assert.rejects(
+          call('click_ref', { ref_id: submit1.ref_id, snapshot_id: previousRunSnapshotId }),
+          /snapshot_mismatch/
+        )
+      }
+      const tree2 = await read('get_ui_tree', { app_name: 'DemoApp' })
+      assert.notEqual(tree2.snapshot_id, tree1.snapshot_id)
+      const submit2 = tree2.elements.find(el => el.title === 'Submit')
+      assert(submit2 && submit2.ref_id !== submit1.ref_id, 'refs must not be reused across snapshots')
+      await assert.rejects(call('click_ref', { ref_id: submit1.ref_id }), /ref_not_found/)
+      await assert.rejects(
+        call('click_ref', { ref_id: submit2.ref_id, snapshot_id: tree1.snapshot_id }),
+        /snapshot_mismatch/
+      )
+      const pairedClick = await read('click_ref', {
+        ref_id: submit2.ref_id,
+        snapshot_id: tree2.snapshot_id,
+      })
+      assert.equal(pairedClick.dry_run, true)
+      assert.deepEqual(pairedClick.clicked_at, { x: 250, y: 320 })
+
+      const tree3 = await read('get_ui_tree', { app_name: 'DemoApp' })
+      const submit3 = tree3.elements.find(el => el.title === 'Submit')
+      assert(submit3 && submit3.ref_id !== submit2.ref_id)
+      previousRunSnapshotId = tree3.snapshot_id
+
       for (const [name, args] of [
-        ['click_ref', { ref_id: tree.elements[0].ref_id }],
+        ['click_ref', { ref_id: submit3.ref_id }],
         ['type_text', { text: '中文🚀' }],
         ['mouse_action', { action: 'click', x: 250, y: 320 }],
         ['press_hotkey', { keys: ['command', 'a'] }],
