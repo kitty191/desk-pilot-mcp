@@ -42,6 +42,17 @@ jobs:
           node --check scripts/package-release.mjs
           node --check scripts/release-manifest.mjs
           node --check tests/release-smoke.mjs
+          node --check tests/dsh-smoke.mjs
 
       - name: Run unit and stdio E2E tests
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+
+      - name: Check archive installation on the runner's native platform
+        shell: bash
+        run: |
+          cargo build --locked
+          target=$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')
+          version=$(cargo metadata --locked --no-deps --format-version 1 | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).packages[0].version")
+          exe=desk-pilot-mcp
+          if [[ "$target" == *windows* ]]; then exe="$exe.exe"; fi
+          node scripts/package-release.mjs "v$version" "$target" "target/debug/$exe"

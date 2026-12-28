@@ -52,11 +52,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Smoke-test release binary
-        run: node tests/release-smoke.mjs target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}
-
-      - name: Package release archive
-        run: node scripts/package-release.mjs "${{ github.ref_name }}" "${{ matrix.target }}" "target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}"
+      - name: Package and test the extracted release
+        shell: bash
+        run: node scripts/package-release.mjs "$GITHUB_REF_NAME" "${{ matrix.target }}" "target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
