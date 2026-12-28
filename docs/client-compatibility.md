@@ -158,6 +158,12 @@ clipboard restoration and focus changes. They cannot prove when a native app con
 
 ## Manual acceptance checklist / 手动验收清单
 
+For native macOS checks, run the AppKit baseline and record application outcomes separately for
+each client. See [native desktop acceptance](./macos-desktop-acceptance.md).
+
+macOS 实机测试请先运行 AppKit 基线，再为各客户端记录应用实际操作结果。见
+[真实桌面验收](./macos-desktop-acceptance.md)。
+
 Run each step for every target client and record pass, fail, or not applicable.
 
 每个目标客户端都应逐项测试，并记录通过、失败或不适用。
