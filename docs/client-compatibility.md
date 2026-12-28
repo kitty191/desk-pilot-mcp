@@ -16,6 +16,31 @@ This page tracks what has been verified for `desk-pilot-mcp` across MCP clients.
 - 客户端兼容性与操作系统原生支持情况分开记录。
 - DSH 指 DeepSeek Harness。
 
+## P5 first connection / P5 首次接入
+
+Run `desk-pilot-mcp self-test --json` before connecting a client. The acceptance check starts
+a fresh `demo` process, negotiates MCP, discovers and calls all 10 tools, recovers from
+`no_snapshot` on the same connection, decodes PNG and JPEG, then checks clean shutdown.
+Generate snippets with [config](./install.md#first-connection--首次连接) from the installed binary.
+
+接入前运行 `desk-pilot-mcp self-test --json`。验收项包括启动新的 `demo` 子进程、MCP 握手、
+发现和调用全部 10 个工具、同一连接内从 `no_snapshot` 恢复、解码 PNG 和 JPEG、正常退出。
+使用最终安装位置的程序[生成配置](./install.md#first-connection--首次连接)。
+
+| Local macOS check / 本机验证 | Observed with generated snippets / 生成配置实测结果 |
+|---|---|
+| DeepSeek Harness npm bridge | Parsed Cordis YAML and mounted the plugin config in memory. After an interrupted call, two runs passed all 10 tools, including images. / 解析 YAML 并在内存中挂载，断线后两轮各通过 10 个工具，含图片。 |
+| Codex CLI 0.180.0 | Temporary TOML, app-server discovery and 10 demo calls passed, including recovery and PNG/JPEG transport. / 临时 TOML 配置，发现及调用 10 个工具，验证错误恢复与图片传输。 |
+| Antigravity CLI 1.6.3 | Temporary JSON listed as enabled, ACP cached 10 schemas. Authentication required before calls. / 临时配置已启用，缓存 10 个工具定义，调用前要求登录。 |
+| Claude Code, CC Switch, generic JSON | JSON shape and executable path tested only. / 本轮只验证 JSON 结构与可执行路径。 |
+
+The local Apple Silicon archive passed extraction and self-test. DSH also passed from a path
+containing spaces and Chinese characters. No user profile, model turn, live input or visual
+rendering was needed. Other release targets still require native runner checks.
+
+本机 Apple Silicon 包通过解压自检，DSH 也通过了含空格与中文的安装路径测试。
+本轮未修改现有用户配置，未调用模型，未验证真实输入或模型识图。其他发布目标仍需对应平台实测。
+
 ## P4 install and release status / P4 安装与发布状态
 
 The tag-triggered workflow `.github/workflows/release.yml` builds on native GitHub-hosted

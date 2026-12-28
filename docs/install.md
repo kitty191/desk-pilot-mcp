@@ -35,6 +35,8 @@ This detects corruption but is not a cryptographic publisher signature.
 摘要可以发现文件损坏，但不等同于发布者数字签名。
 
 ```sh
+(
+set -e
 VERSION=v0.1.0
 TARGET=aarch64-apple-darwin
 ASSET="desk-pilot-mcp-${VERSION}-${TARGET}.tar.gz"
@@ -42,10 +44,12 @@ BASE="https://github.com/kitty191/desk-pilot-mcp/releases/download/${VERSION}"
 curl -fL -o "${ASSET}" "${BASE}/${ASSET}"
 curl -fL -o SHA256SUMS "${BASE}/SHA256SUMS"
 grep -F "  ${ASSET}" SHA256SUMS | shasum -a 256 -c -
-mkdir -p "$HOME/.local/bin"
-tar -xzf "${ASSET}" -C "$HOME/.local/bin"
-"$HOME/.local/bin/desk-pilot-mcp" version
-"$HOME/.local/bin/desk-pilot-mcp" doctor --json
+INSTALL="$HOME/.local/desk-pilot-mcp/${VERSION}"
+mkdir -p "$INSTALL"
+tar -xzf "${ASSET}" -C "$INSTALL"
+"$INSTALL/desk-pilot-mcp" version
+"$INSTALL/desk-pilot-mcp" self-test --json
+)
 ```
 
 For Linux use `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`. macOS may block an
@@ -75,7 +79,7 @@ $Install = "$env:LOCALAPPDATA\Programs\desk-pilot-mcp"
 New-Item -ItemType Directory -Force $Install | Out-Null
 Expand-Archive -Force $Asset $Install
 & "$Install\desk-pilot-mcp.exe" version
-& "$Install\desk-pilot-mcp.exe" doctor --json
+& "$Install\desk-pilot-mcp.exe" self-test --json
 ```
 
 Windows packages are not Authenticode-signed. SmartScreen or organizational policy can warn or
@@ -85,23 +89,55 @@ Windows 包没有 Authenticode 签名。SmartScreen 或组织策略可能发出�
 
 ## First connection / 首次连接
 
-Before registering the server in an agent, run the isolated desktop:
+Run the installed binary from its permanent location. A bare `demo` waits for an MCP
+client on stdin. Use `self-test` for a standalone check that exits automatically.
 
-在 agent 中注册前，先运行隔离模拟桌面：
+请在固定安装位置运行程序。直接运行 `demo` 会等待客户端从标准输入发送请求。独立验证请用
+`self-test`，它会自动完成检查并退出。
 
 ```sh
-/absolute/path/to/desk-pilot-mcp demo
+BIN=/absolute/path/to/desk-pilot-mcp
+"$BIN" self-test --json
+"$BIN" config dsh
+"$BIN" config antigravity
+"$BIN" config codex
+"$BIN" config claude-code
+"$BIN" config cc-switch
+"$BIN" config json
 ```
 
-Use the agent's MCP server settings with the absolute executable path and arguments `["demo"]`.
-Call `get_system_info`, `get_ui_tree` and `take_screenshot`. The demo is synthetic and never
-reads or controls the real desktop. Then change the arguments to `["serve", "--dry-run"]` to
-check permissions and inspect the real screen without sending mutating input. This mode still
-reads live windows, accessibility content and screenshots.
+In PowerShell use `& "$Install\desk-pilot-mcp.exe" config codex`, substituting the desired client.
+`self-test --json` returns one report. Expect `ok: true`, 10 tools, PNG and JPEG, and exit code 0.
+On failure inspect `error` (exit 1). The 20-second check launches only a local demo child.
+It cannot verify agent rendering or host permissions. Use `doctor --json` separately on macOS.
 
-在 agent 的 MCP 设置中填写程序绝对路径，参数使用 `["demo"]`。调用 `get_system_info`、`get_ui_tree`
-和 `take_screenshot`。演示数据是合成的，不读取或控制真实桌面。随后可将参数改为
-`["serve", "--dry-run"]`，检查权限并观察真实屏幕，但不发送写操作。该模式仍会读取真实窗口、无障碍内容和截图。
+PowerShell 可运行 `& "$Install\desk-pilot-mcp.exe" config codex`，按需替换客户端。
+自检只启动本地模拟子进程，限时 20 秒。成功时 JSON 包含 `ok: true`、10 个工具及 PNG 和 JPEG，
+退出码为 0。失败时退出码为 1，请查看 `error`。自检无法验证模型识图或宿主权限，
+macOS 原生权限请另用 `doctor --json` 检查。
+
+| Client / 客户端 | How to use the printed snippet / 片段用法 |
+|---|---|
+| DeepSeek Harness | Save as a separate Cordis YAML patch for a test profile. / 另存为独立的 Cordis YAML 补丁，在测试 profile 中使用。 |
+| Codex | Add the printed TOML table once. / 添加输出的 TOML 表，避免重复定义。 |
+| Antigravity, Claude Code, CC Switch, JSON | Merge the named entry under `mcpServers`. / 只合并 `mcpServers` 下的服务项，保留已有服务。 |
+
+`config` prints to stdout only. Check for name conflicts before merging. Regenerate the snippet
+if you move the binary. Start a fresh client session, select `desk_pilot_demo` and ask it to call
+`get_system_info` and `get_ui_tree`. Expect `DemoApp`, `dry_run: true` and a Submit button at
+(250, 320). A `click_ref` using its ref and snapshot should return that planned point.
+Use `take_screenshot` to check that the client actually shows an orange button.
+
+`config` 仅输出到终端。合并前请检查服务名是否冲突，移动程序后需重新生成配置。新开客户端会话，
+选择 `desk_pilot_demo` 并调用 `get_system_info` 和 `get_ui_tree`。应看到 `DemoApp`、
+`dry_run: true` 和中心位于 (250, 320) 的 Submit 按钮。携带对应引用和快照调用 `click_ref`
+应返回该计划坐标。再用 `take_screenshot` 确认客户端确实显示了橙色按钮。
+
+| `config <client> --mode` | Service / 服务 | Effect / 行为 |
+|---|---|---|
+| `demo` (default / 默认) | `desk_pilot_demo` | Synthetic data only / 只读模拟数据，不接触真实桌面 |
+| `dry-run` | `desk_pilot_dry_run` | Can read real macOS windows, UI and screenshots, input is simulated / 可读取 macOS 真实界面和截图，仅模拟输入 |
+| `live` | `desk_pilot_live` | Real input enabled, macOS only / 可发送真实输入，仅 macOS 可生成 |
 
 For macOS live use, grant Accessibility and Screen Recording to the host application that starts
 the server, restart that host, and rerun `doctor --json`. Keep the default sensitive-app block
@@ -115,7 +151,7 @@ macOS 实际操作前，将辅助功能与录屏权限授予启动服务的宿�
 ## Build from source / 从源码编译
 
 When a release does not provide your architecture, install Rust stable and build on the target OS.
-macOS release packages are tested for Intel and Apple Silicon. Non-macOS source builds still use
+macOS release targets include Intel and Apple Silicon. Non-macOS source builds still use
 the fallback backend.
 
 若 Release 没有提供你的架构，请安装 Rust stable 并在目标系统编译。macOS 发布包分别适用于 Intel
@@ -125,19 +161,19 @@ the fallback backend.
 git clone https://github.com/kitty191/desk-pilot-mcp.git
 cd desk-pilot-mcp
 cargo build --release --locked
-./target/release/desk-pilot-mcp doctor --json
+./target/release/desk-pilot-mcp self-test --json
 ```
 
 ## Versioned release contents / 版本化发布内容
 
 A tag matching the Cargo package version, such as `v0.1.0`, starts native CI builds for every
-listed target. Each packaged binary is smoke-tested with MCP initialization, 10-tool discovery
-and a synthetic `get_system_info` call. GitHub publishes all five archives with generated release
+listed target. CI extracts each archive, checks its files, runs the installed self-test and
+uses an independent Node client to verify discovery and a demo call. GitHub publishes all five archives with generated release
 notes and SHA-256 checksums only after every build succeeds. No release is produced from an
 untagged push. Publishing a version tag is a separate release action and is not performed by a
 normal branch push.
 
 tag 必须与 Cargo 包版本一致，例如 `v0.1.0`。推送 tag 后，CI 会在各目标 runner 上构建五种平台包，
-并对每个二进制执行 MCP 握手、10 个工具发现与合成 `get_system_info` 调用。只有全部构建通过后，
+逐包解压、检查文件、运行内置自检，再用独立 Node 客户端验证工具发现与模拟调用。只有全部构建通过后，
 GitHub 才会发布带自动说明和 SHA-256 摘要的 Release。创建版本 tag 是单独的发布动作，普通分支推送
 不会发布版本。

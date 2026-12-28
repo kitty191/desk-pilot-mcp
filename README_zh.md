@@ -86,7 +86,18 @@ cargo build --release --locked
 ./target/release/desk-pilot-mcp
 ```
 
-### 2. 运行环境与权限自检（`doctor`）
+### 2. 验证安装并预览客户端配置
+
+```sh
+./target/release/desk-pilot-mcp self-test --json
+./target/release/desk-pilot-mcp config dsh
+./target/release/desk-pilot-mcp config antigravity
+```
+
+请在程序的最终安装位置运行。自检仅使用模拟桌面，`config` 默认输出演示配置，不会改动客户端文件。
+还可选择 `codex`、`claude-code`、`cc-switch` 或 `json`。三种模式的区别和接入步骤见[首次连接](./docs/install.md#first-connection--首次连接)。
+
+### 3. 运行环境与权限自检（`doctor`）
 
 ```bash
 ./target/release/desk-pilot-mcp doctor
@@ -117,6 +128,8 @@ desk-pilot-mcp [OPTIONS] [COMMAND]
 子命令：
   serve     启动 stdio MCP 服务（省略子命令时的默认行为）
   demo      使用内存模拟桌面验证 MCP 工具和图片传输，不读取或控制真实桌面
+  self-test 通过 stdio 自动验证模拟桌面并退出，可选 --json
+  config    输出客户端配置片段，默认使用 --mode demo
   doctor    检测系统权限、显示器分辨率、Retina 缩放比例与就绪状态
   version   打印版本号并退出
 
