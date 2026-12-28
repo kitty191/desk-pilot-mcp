@@ -19,6 +19,9 @@ node tests/macos-desktop.mjs target/release/desk-pilot-mcp
 node tests/macos-desktop.mjs target/release/desk-pilot-mcp --live
 # Run the separate suite for the installed system applications.
 node tests/macos-desktop.mjs target/release/desk-pilot-mcp --live --apps
+# Exercise the same application cases through the installed MCP clients.
+node tests/macos-desktop.mjs target/release/desk-pilot-mcp --live --apps --client=dsh
+node tests/macos-desktop.mjs target/release/desk-pilot-mcp --live --apps --client=codex
 ```
 
 Grant Accessibility and Screen Recording to the host shown by macOS when preparing a live test.
@@ -38,8 +41,15 @@ The JSON report lists each task as passed, failed, blocked or skipped. Exit stat
 checks pass, 1 on failure and 2 when checks are blocked by permissions, mode or fixture state.
 The permission-denied case applies only when Accessibility is missing.
 
+The client modes require the corresponding CLI on PATH. DSH uses the MCP bridge and tool registry
+from the installed npm distribution. Codex uses a temporary app-server profile and an ephemeral
+thread. The harness sends tool calls directly and removes the profiles with the rest of the test
+directory.
+
 JSON 报告逐项记录通过、失败或受阻。全部通过返回 0，遇到失败返回 1，有用例因权限、运行方式或
 测试状态受阻返回 2。「缺少辅助功能权限」拒绝用例只在系统未授权时适用。
+客户端模式需要 PATH 中能找到对应 CLI。DSH 使用已安装 npm 发行版的 MCP 桥接层和工具注册表。
+Codex 使用临时 app-server 配置和临时会话。脚本直接发出工具调用，配置会随临时目录一起删除。
 
 ## Application and client trials / 应用与客户端实测
 
@@ -133,8 +143,43 @@ the empty TextEdit instance launched by the test.
 
 增加退出核对后，系统应用套件复跑通过 29 项，其中包括退出本次启动且已关完窗口的 TextEdit。
 
-The P6 application target remains 100 executed tasks. This run uses the reference client.
-Capture and input trials through the named agent clients and the System Settings trial are still open.
+## Client matrix / 客户端实测矩阵
 
-P6 的 100 项应用任务目标仍待完成。本轮使用基准客户端，各目标 agent 的真实截图和输入以及
-系统设置用例仍待验收。
+The expanded suite was run once per client on macOS 26.5.2 with fresh temporary targets.
+Each run passed 35 application cases and six cleanup or shutdown checks.
+
+扩展套件在 macOS 26.5.2 上逐客户端使用新建临时目标各跑一轮。每轮通过 35 项应用用例，
+另有 6 项清理或退出检查。
+
+| MCP client / 客户端 | TextEdit | Finder | Safari | Application total / 应用合计 |
+|---|---:|---:|---:|---:|
+| Reference stdio / 基准客户端 | 19/19 | 8/8 | 8/8 | 35/35 |
+| DeepSeek Harness 0.4.0-rc.1 MCP bridge | 19/19 | 8/8 | 8/8 | 35/35 |
+| Codex CLI 0.180.0 app-server | 19/19 | 8/8 | 8/8 | 35/35 |
+
+The 105 executions cover 35 shared scenarios on three client paths. TextEdit matched saved
+bytes in all 16 input cases, including both Chinese variants, CJK punctuation and multiline
+text. Finder selected six files, including names with spaces, Chinese and accents. Safari
+rejected moved, disabled and superseded references, then verified form state and page
+scrolling. No wrong-window actions, failed safety rejections, crashes or hangs were observed.
+Each run verified temporary window closure and clean server shutdown.
+
+105 次执行由 35 个共用场景经三种客户端路径完成。TextEdit 的 16 组输入逐字比对落盘内容，
+包括简繁中文、中文标点和多行文本。Finder 核对 6 个文件的选中状态，涵盖空格、中文和重音
+字符。Safari 拒绝移动、禁用和快照失效的目标，并核对表单状态和滚动。未观察到跨窗口误操作、
+安全拦截失效、崩溃或挂起。每轮均核对了临时窗口关闭和服务退出。
+
+A separate read-only System Settings check opened About, read 43 interactive elements via
+MCP and verified exit of the instance launched for the trial.
+
+另做一轮系统设置只读检查。通过 MCP 读取「关于本机」中的 43 个交互控件，并确认本轮启动的
+系统设置已退出。
+
+Antigravity CLI 1.6.3 initialized ACP in a disposable profile and returned
+`Authentication required` at `session/new`. Antigravity's earlier signed-in desktop run
+covers demo tool calls and screenshot recognition. Live input and screenshots through its
+agent remain pending. The DSH and Codex runs above exercised direct tool calls.
+
+Antigravity CLI 1.6.3 能在临时配置中完成 ACP 初始化，`session/new` 返回
+`Authentication required`。之前在已登录桌面端完成的模拟调用和识图记录仍有效。
+Antigravity agent 的实机输入与截图尚待验收。上表中的 DSH 和 Codex 均为直接工具调用。
