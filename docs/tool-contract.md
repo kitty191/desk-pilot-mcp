@@ -129,6 +129,10 @@ application before each direct character, paste, hotkey and optional Enter. On f
 for partial input. The OS can still switch fields or windows in the same application. Cancellation
 cannot retract an event already sent. Separate server processes do not share this lock.
 
+Editors can transform direct keystrokes through capitalization, substitution or other automatic
+text features. To insert an exact literal in such an editor, request `mode: "clipboard"` and
+verify the resulting text. For example, TextEdit can capitalize the first word when typing directly.
+
 Clipboard mode backs up text or an empty clipboard. A failed backup, multiple items or non-text-only
 data stop the operation before paste. Formatting and other representations of text may be lost.
 `clipboard_changed` stops input when a conflicting copy is detected. `clipboard_restore_failed`
@@ -138,6 +142,9 @@ External clipboard writes and forced process termination can still race cleanup.
 键盘请求在清理完成前持有当前服务进程的写锁。直接输入每个字符、粘贴、快捷键和可选回车之前，
 都会复核前台应用。焦点变化时应检查已输入的部分。同一应用内仍可能切换窗口或输入框，已发送的
 事件无法撤回。不同服务进程不共享写锁。
+
+编辑器可能对直接输入应用自动大写、替换或其他文本处理。需要原样写入时，在这类编辑器中显式使用
+`mode: "clipboard"` 并核对输入结果。例如 TextEdit 可能在直接输入时自动大写首词。
 
 剪贴板模式可恢复文本或空状态。备份失败、多条目或只有非文本内容时停止粘贴。富文本格式等
 附加内容可能丢失。检测到其他复制操作会以 `clipboard_changed` 停止。收到
