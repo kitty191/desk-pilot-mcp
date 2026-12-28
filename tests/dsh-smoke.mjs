@@ -3,16 +3,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { fileURLToPath } from 'node:url'
+import { createDshHost } from './dsh-test-host.mjs'
 
 const [, , launcher, binary] = process.argv
 assert(launcher && binary, 'Usage: node tests/dsh-smoke.mjs <dsh npm launcher> <desk-pilot-mcp>')
 const command = realpathSync(binary)
-const requireFromDsh = createRequire(realpathSync(launcher))
-const load = name => import(pathToFileURL(requireFromDsh.resolve('@deepseek-ai/' + name)))
+const installedLauncher = realpathSync(launcher)
 const originalDir = process.cwd()
 const home = mkdtempSync(join(tmpdir(), 'desk-pilot-dsh-'))
 process.chdir(home)
@@ -20,18 +19,9 @@ process.env.HOME = home
 process.env.DSH_HOME = join(home, '.dsh')
 
 try {
-  const { Context } = await load('cordis')
-  const { default: Prompt } = await load('dsh-system-prompt')
-  const { default: Tools } = await load('dsh-tools')
-  const { apply } = await load('dsh-tool-registry-native')
-  const { McpClientHost } = await load('dsh-mcp-client')
-  const ctx = new Context()
-  new Prompt(ctx, {})
-  new Tools(ctx)
-  apply(ctx)
-  const host = new McpClientHost(ctx)
+  const { context: ctx, host, parseYaml } = await createDshHost(installedLauncher)
   const snippet = execFileSync(command, ['config', 'dsh'], { encoding: 'utf8', timeout: 5000 })
-  const [patch] = requireFromDsh('yaml').parse(snippet)
+  const [patch] = parseYaml(snippet)
   const [plugin] = patch.insert
   assert.equal(plugin.name, '@deepseek-ai/dsh-mcp-client')
   assert.deepEqual(plugin.config, {

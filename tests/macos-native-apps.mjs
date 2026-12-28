@@ -204,6 +204,12 @@ export async function runNativeApps({
     ['multiline', '第一行\nsecond line\n第三行', 'clipboard'],
     ['emoji modifiers', '👩‍💻 👍🏽'],
     ['space and punctuation', '  punctuation: ["ok"]  ', 'clipboard'],
+    ['tabs and indentation', '项目\t42\n\t完成', 'clipboard'],
+    ['CJK punctuation', '（测试）、「完成」；下一步。', 'clipboard'],
+    ['mixed direction text', 'English العربية עברית 42', 'clipboard'],
+    ['Cyrillic and Greek', 'Привет κόσμε'],
+    ['combining diacritics on Chinese pinyin', 'lu\u0308\u0300 se\u0300'],
+    ['an internal blank line', '开始\n\n完成 🚀', 'clipboard'],
   ]
 
   const folder = {
@@ -211,7 +217,8 @@ export async function runNativeApps({
     path: join(temp, `P6 Finder ${suffix}`),
   }
   mkdirSync(folder.path)
-  for (const name of ['Alpha.txt', 'Bravo.txt', 'Charlie.txt']) {
+  const fileNames = ['Alpha.txt', 'Bravo.txt', 'Charlie.txt', 'Draft notes.txt', '报告.txt', 'café.txt']
+  for (const name of fileNames) {
     writeFileSync(join(folder.path, name), `P6 ${name}\n`, { mode: 0o600 })
   }
 
@@ -241,6 +248,7 @@ export async function runNativeApps({
   <div id="controls">
     <button id="submit" type="button">P6 Submit form</button>
     <button id="move" type="button">P6 Move submit</button>
+    <button id="disabled" type="button" disabled>P6 Disabled action</button>
   </div>
 </main>
 <script>
@@ -307,7 +315,7 @@ export async function runNativeApps({
       assert.ok((await read('list_windows')).windows.some(window => window.pid === state.pid && window.title === state.title))
       finderReady = true
     })
-    for (const name of ['Alpha.txt', 'Bravo.txt', 'Charlie.txt']) {
+    for (const name of fileNames) {
       await task(`Finder: select ${name} and verify the selected file`, !finderReady && 'Temporary Finder folder unavailable', async () => {
         await selectFile(folder, name)
         assert.ok(existsSync(join(folder.path, name)))
@@ -352,6 +360,24 @@ export async function runNativeApps({
       await until(() => observe(page, stateLabel), state => state.value === `submitted=${nextCount}, moved=1`,
         'Refreshed reference did not submit the form')
     })
+    await task('Safari: reject the disabled form control', !safariReady && 'Local Safari form unavailable', async () => {
+      const snapshot = await tree(page)
+      const disabled = snapshot.elements.find(node => node.title === 'P6 Disabled action')
+      assert.equal(disabled?.enabled, false)
+      const before = await observe(page, stateLabel)
+      await guard(page)
+      await assert.rejects(() => read('click_ref', reference(snapshot, 'P6 Disabled action')), { code: 'element_disabled' })
+      assert.equal((await observe(page, stateLabel)).value, before.value)
+    })
+    await task('Safari: reject a reference after the client refreshes the snapshot', !safariReady && 'Local Safari form unavailable', async () => {
+      const stale = reference(await tree(page), 'P6 Submit form')
+      const newer = reference(await tree(page), 'P6 Submit form')
+      assert.notEqual(stale.snapshot_id, newer.snapshot_id)
+      const before = await observe(page, stateLabel)
+      await guard(page)
+      await assert.rejects(() => read('click_ref', stale), { code: 'snapshot_mismatch' })
+      assert.equal((await observe(page, stateLabel)).value, before.value)
+    })
     await task('Safari: capture the window with the local form', !safariReady && 'Local Safari form unavailable', () => capture(page))
     await task('Safari: scroll the local page and verify its offset', !safariReady && 'Local Safari form unavailable', async () => {
       const { bounds } = await activeWindow(page)
@@ -362,6 +388,14 @@ export async function runNativeApps({
       await read('scroll', { ...point, delta_x: 0, delta_y: -300 })
       await until(() => observe(page, scrollLabel), state => Number(state.value) > 32,
         'The local page did not scroll after the MCP call')
+    })
+    await task('Safari: scroll back to the beginning of the local page', !safariReady && 'Local Safari form unavailable', async () => {
+      const { bounds } = await activeWindow(page)
+      assert.ok(Number((await observe(page, scrollLabel)).value) > 32)
+      await guard(page)
+      const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height * 0.65 }
+      await read('scroll', { ...point, delta_x: 0, delta_y: 600 })
+      await until(() => observe(page, scrollLabel), state => state.value === '0', 'The local page did not return to the top')
     })
   } finally {
     await cleanup(async () => {

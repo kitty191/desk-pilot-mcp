@@ -6,13 +6,18 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { runNativeApps } from './macos-native-apps.mjs'
+import { startCodex, startDsh } from './macos-test-clients.mjs'
 
 const [executable, ...flags] = process.argv.slice(2)
 const apps = flags.includes('--apps')
 const live = flags.includes('--live')
-if (process.platform !== 'darwin' || !executable || flags.some(flag => !['--live', '--apps'].includes(flag)) ||
-    (apps && !live)) {
-  console.error('Usage on macOS: node tests/macos-desktop.mjs <desk-pilot-mcp> [--live [--apps]]')
+const clientFlags = flags.filter(flag => flag.startsWith('--client='))
+const client = clientFlags[0]?.slice('--client='.length) ?? 'stdio'
+if (process.platform !== 'darwin' || !executable || clientFlags.length > 1 ||
+    !['stdio', 'dsh', 'codex'].includes(client) ||
+    flags.some(flag => !['--live', '--apps', `--client=${client}`].includes(flag)) ||
+    (apps && !live) || (client !== 'stdio' && !apps)) {
+  console.error('Usage on macOS: node tests/macos-desktop.mjs <desk-pilot-mcp> [--live [--apps [--client=dsh|codex]]]')
   process.exit(2)
 }
 const binary = realpathSync(executable)
@@ -41,9 +46,9 @@ async function cleanup(run) {
   }
 }
 
-function processLines(command, args) {
+function processLines(command, args, options = {}) {
   // Keep the pipes available to clean up after a terminal interrupt.
-  const child = spawn(command, args, { detached: true, stdio: ['pipe', 'pipe', 'inherit'] })
+  const child = spawn(command, args, { ...options, detached: true, stdio: ['pipe', 'pipe', 'inherit'] })
   const ended = new Promise(resolve => {
     child.once('close', (code, signal) => resolve({ code, signal }))
     child.once('error', error => resolve({ error: error.message }))
@@ -56,12 +61,12 @@ function processLines(command, args) {
       checkInterrupted()
       child.stdin.write(line + '\n')
     },
-    async next() {
+    async next(timeout = MAX_WAIT) {
       let timer
       try {
         const line = await Promise.race([
           lines.next(),
-          new Promise((_, reject) => { timer = setTimeout(() => reject(new UnsafeState('Child response timed out')), MAX_WAIT) }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new UnsafeState('Child response timed out')), timeout) }),
         ])
         if (line.done) throw new UnsafeState('Child closed stdout')
         return JSON.parse(line.value)
@@ -454,7 +459,9 @@ async function runFixture(read, info) {
 }
 
 try {
-  server = await startServer()
+  const clientOptions = { binary, temp, processLines, ToolError }
+  server = client === 'codex' ? await startCodex(clientOptions) :
+    client === 'dsh' ? await startDsh(clientOptions) : await startServer()
   const read = async (name, args) => (await server.call(name, args)).data
   const info = await read('get_system_info')
   preflight = {
@@ -500,5 +507,5 @@ try {
 const summary = Object.fromEntries(['passed', 'failed', 'blocked', 'skipped'].map(key => [
   key, outcomes.filter(outcome => outcome.status === key).length,
 ]))
-console.log(JSON.stringify({ preflight, live, summary, failure, outcomes }, null, 2))
+console.log(JSON.stringify({ client, preflight, live, summary, failure, outcomes }, null, 2))
 process.exitCode = interrupted ? 130 : failure || summary.failed ? 1 : summary.blocked ? 2 : 0
