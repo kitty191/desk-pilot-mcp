@@ -1,7 +1,9 @@
 mod config;
 mod coords;
+mod onboarding;
 mod platform;
 mod safety;
+mod self_test;
 mod server;
 mod ui_tree;
 
@@ -40,6 +42,14 @@ enum Commands {
     Demo,
     /// Inspect OS permissions, displays, Retina scaling, and host readiness.
     Doctor(DoctorArgs),
+    /// Run a bounded stdio check using this executable in isolated demo mode.
+    SelfTest {
+        /// Emit one JSON report and exit.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a client configuration snippet without reading or writing any profile.
+    Config(onboarding::ConfigArgs),
     /// Print the binary version and exit.
     Version,
 }
@@ -273,6 +283,19 @@ async fn main() -> ExitCode {
             run_serve(config, Arc::new(MockBackend::new())).await
         }
         Some(Commands::Doctor(args)) => run_doctor(args),
+        Some(Commands::SelfTest { json }) => self_test::run(json),
+        Some(Commands::Config(args)) => {
+            if cli.serve_args.dry_run
+                || !cli.serve_args.block_apps.is_empty()
+                || cli.serve_args.disable_failsafe
+                || cli.serve_args.allow_sensitive
+                || cli.serve_args.max_image_width != DEFAULT_MAX_IMAGE_WIDTH
+            {
+                eprintln!("Use config <client> --mode demo|dry-run|live without serve options.");
+                return ExitCode::from(2);
+            }
+            onboarding::print_config(args)
+        }
         Some(Commands::Version) => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS

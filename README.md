@@ -86,7 +86,20 @@ The standalone binary is produced at:
 ./target/release/desk-pilot-mcp
 ```
 
-### 2. Run Environment & Permission Diagnostics (`doctor`)
+### 2. Check the installation and preview a client configuration
+
+```sh
+./target/release/desk-pilot-mcp self-test --json
+./target/release/desk-pilot-mcp config dsh
+./target/release/desk-pilot-mcp config antigravity
+```
+
+Run these from the final installation location. The self-test uses a synthetic desktop.
+`config` prints a demo snippet to stdout and leaves client profiles untouched. Other targets
+include `codex`, `claude-code`, `cc-switch` and `json`. See [first connection](./docs/install.md#first-connection--首次连接)
+for the difference between demo, dry-run and live input.
+
+### 3. Run Environment & Permission Diagnostics (`doctor`)
 
 ```bash
 ./target/release/desk-pilot-mcp doctor
@@ -117,6 +130,8 @@ desk-pilot-mcp [OPTIONS] [COMMAND]
 Commands:
   serve     Start the MCP server over stdio (default when omitted)
   demo      Test MCP calls and images with an isolated, synthetic desktop
+  self-test Run the demo through stdio and exit (--json for automation)
+  config    Print a client snippet (default --mode demo)
   doctor    Check OS permissions, displays, Retina scaling, and host readiness
   version   Print version and exit
 

@@ -1,7 +1,6 @@
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { spawnSync } from 'node:child_process'
 import { execFileSync } from 'node:child_process'
 
 const [version, target, binaryPath] = process.argv.slice(2)
@@ -22,13 +21,18 @@ if (target.includes('windows') !== process.platform.startsWith('win')) {
 
 const binary = resolve(binaryPath)
 const archive = `desk-pilot-mcp-${version}-${target}.${target.includes('windows') ? 'zip' : 'tar.gz'}`
-const stage = mkdtempSync(join(tmpdir(), 'desk-pilot-release-'))
 const dist = resolve('dist')
 mkdirSync(dist, { recursive: true })
+const temp = mkdtempSync(join(tmpdir(), 'desk-pilot-release-'))
+const stage = join(temp, 'stage')
+const extracted = join(temp, 'extracted')
+const output = join(dist, archive)
 try {
   const exe = target.includes('windows') ? 'desk-pilot-mcp.exe' : 'desk-pilot-mcp'
+  mkdirSync(stage)
   mkdirSync(join(stage, 'docs'))
-  for (const [source, name] of [
+  mkdirSync(join(stage, 'examples'))
+  const files = [
     [binary, exe],
     ['README.md', 'README.md'],
     ['README_zh.md', 'README_zh.md'],
@@ -36,19 +40,32 @@ try {
     ['docs/install.md', join('docs', 'install.md')],
     ['docs/client-compatibility.md', join('docs', 'client-compatibility.md')],
     ['docs/tool-contract.md', join('docs', 'tool-contract.md')],
-  ]) {
+    ['examples/dsh.cordis.patch.yml', join('examples', 'dsh.cordis.patch.yml')],
+  ]
+  for (const [source, name] of files) {
     copyFileSync(source, join(stage, name))
   }
   if (!target.includes('windows')) chmodSync(join(stage, exe), 0o755)
 
-  const result = target.includes('windows')
-    ? spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-      `Compress-Archive -Path '${join(stage, '*').replaceAll("'", "''")}' -DestinationPath '${join(dist, archive).replaceAll("'", "''")}' -Force`],
-    { stdio: 'inherit' })
-    : spawnSync('tar', ['-czf', join(dist, archive), '-C', stage, '.'], { stdio: 'inherit' })
-  if (result.error) throw result.error
-  if (result.status !== 0) throw new Error(`Archive creation failed with exit code ${result.status}`)
-  console.log(resolve(dist, archive))
+  mkdirSync(extracted)
+  if (target.includes('windows')) {
+    execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      Compress-Archive -Path * -DestinationPath $env:ARCHIVE_PATH -Force
+      Expand-Archive -LiteralPath $env:ARCHIVE_PATH -DestinationPath $env:EXTRACT_PATH
+    `], { cwd: stage, stdio: 'inherit', env: { ...process.env, ARCHIVE_PATH: output, EXTRACT_PATH: extracted } })
+  } else {
+    execFileSync('tar', ['-czf', output, '-C', stage, '.'])
+    execFileSync('tar', ['-xzf', output, '-C', extracted])
+  }
+  for (const [, name] of files) {
+    const entry = statSync(join(extracted, name))
+    if (!entry.isFile() || !entry.size) throw new Error(`Invalid archive entry: ${name}`)
+  }
+  const installed = join(extracted, exe)
+  execFileSync(installed, ['self-test', '--json'], { cwd: extracted, stdio: 'inherit', timeout: 30000 })
+  execFileSync(process.execPath, ['tests/release-smoke.mjs', installed], { stdio: 'inherit', timeout: 30000 })
+  console.log(output)
 } finally {
-  rmSync(stage, { recursive: true, force: true })
+  rmSync(temp, { recursive: true, force: true })
 }

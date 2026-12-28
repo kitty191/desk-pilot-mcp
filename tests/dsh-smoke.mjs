@@ -1,6 +1,7 @@
 // Optional integration test with the MCP client shipped in the DSH npm CLI.
 // Load only the in-process registry and bridge. No DSH profile or model turn.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -29,9 +30,15 @@ try {
   new Tools(ctx)
   apply(ctx)
   const host = new McpClientHost(ctx)
+  const snippet = execFileSync(command, ['config', 'dsh'], { encoding: 'utf8', timeout: 5000 })
+  const [patch] = requireFromDsh('yaml').parse(snippet)
+  const [plugin] = patch.insert
+  assert.equal(plugin.name, '@deepseek-ai/dsh-mcp-client')
+  assert.deepEqual(plugin.config, {
+    serverName: 'desk_pilot_demo', transport: 'stdio', command, args: ['demo'], env: {},
+  })
   const config = host.validate({
-    serverName: 'desk_pilot', transport: 'stdio', command, args: ['demo'], env: {},
-    startupTimeoutMs: 15000, failOnStartupError: true,
+    ...plugin.config, startupTimeoutMs: 15000, failOnStartupError: true,
   }, [])
 
   const broken = host.mount(host.validate({
@@ -57,7 +64,7 @@ try {
       await instance.ready
       assert.equal(ctx.tools.getAll().length, 10)
       const call = async (name, args = {}) => {
-        const tool = ctx.tools.get('mcp__desk_pilot__' + name)
+        const tool = ctx.tools.get('mcp__desk_pilot_demo__' + name)
         assert(tool, 'Missing tool ' + name)
         const result = await tool.execute(args, { signal: AbortSignal.timeout(5000) })
         const textBlock = [...result.content].reverse().find(block => block.type === 'text')
