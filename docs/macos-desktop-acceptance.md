@@ -175,11 +175,27 @@ MCP and verified exit of the instance launched for the trial.
 另做一轮系统设置只读检查。通过 MCP 读取「关于本机」中的 43 个交互控件，并确认本轮启动的
 系统设置已退出。
 
-Antigravity CLI 1.6.3 initialized ACP in a disposable profile and returned
-`Authentication required` at `session/new`. Antigravity's earlier signed-in desktop run
-covers demo tool calls and screenshot recognition. Live input and screenshots through its
-agent remain pending. The DSH and Codex runs above exercised direct tool calls.
+The DSH and Codex runs above exercised direct tool calls. Antigravity CLI 1.6.3 initialized
+ACP in a disposable profile and returned `Authentication required` at `session/new`.
+Antigravity Desktop 2.43.1 ran a separate signed-in test on macOS 26.5.2 with Gemini Neon.
+The agent discovered three test tools after restarting the app and called each after one-time
+approval. A temporary stdio adapter restricted the calls to two AppKit test windows and
+forwarded them to the native `desk-pilot-mcp serve` backend at revision `1974cc1`.
 
-Antigravity CLI 1.6.3 能在临时配置中完成 ACP 初始化，`session/new` 返回
-`Authentication required`。之前在已登录桌面端完成的模拟调用和识图记录仍有效。
-Antigravity agent 的实机输入与截图尚待验收。上表中的 DSH 和 Codex 均为直接工具调用。
+上表中的 DSH 和 Codex 均为直接工具调用。Antigravity CLI 1.6.3 能在临时配置中完成 ACP
+初始化，`session/new` 返回 `Authentication required`。另在 macOS 26.5.2 上用已登录的
+Antigravity Desktop 2.43.1 和 Gemini Neon 做了一轮实测。重启桌面端后发现 3 个测试工具，
+每次调用均经单次授权。临时 stdio 适配器仅允许操作两个 AppKit 测试窗口，并将调用交给
+`1974cc1` 的原生 `desk-pilot-mcp serve` 后端。
+
+| Antigravity Desktop case / 桌面端用例 | Observed / 实测 |
+|---|---|
+| Window screenshot / 窗口截图 | The agent read the correct five-digit code from the 800 × 521 PNG using `read_file` on Antigravity's cached copy of the MCP image. / Agent 通过 `read_file` 读取 Antigravity 转存的 800 × 521 PNG，识别出正确的五位数字。 |
+| Reference recovery / 引用恢复 | The moved button's old reference returned `target_changed` and neither window received a click. After refreshing the reference, the target received one click and the second window received zero. / 按钮移动后旧引用返回 `target_changed`，两个窗口均未收到点击。刷新引用后，目标窗口收到一次点击，另一窗口为零。 |
+| Direct Unicode input / Unicode 直接输入 | The temporary editor matched the complete two-line Chinese and emoji string. / 临时编辑器中的两行中文和表情符号逐字匹配。 |
+
+The native trace confirmed all three tool results. The Antigravity desktop run covered the
+AppKit fixture. Its 35-case TextEdit, Finder and Safari suite remains pending.
+
+原生调用记录核对了三项工具的结果。Antigravity 桌面端本轮覆盖 AppKit 测试窗口。
+TextEdit、Finder 和 Safari 的 35 项套件仍待在该客户端实测。
