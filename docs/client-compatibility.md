@@ -16,6 +16,20 @@ This page tracks what has been verified for `desk-pilot-mcp` across MCP clients.
 - 客户端兼容性与操作系统原生支持情况分开记录。
 - DSH 指 DeepSeek Harness。
 
+## P6 native macOS acceptance / P6 macOS 实机验收
+
+The reference stdio client, DeepSeek Harness and Codex each passed 35 native app cases.
+Antigravity Desktop 2.43.1 with Gemini Neon passed three AppKit cases through a restricted
+test adapter. These covered a PNG screenshot read from Antigravity's cached image, recovery
+from a moved button's stale reference, and exact multiline Unicode input. See the
+[native acceptance results](./macos-desktop-acceptance.md#client-matrix--客户端实测矩阵)
+for test scope and pending coverage.
+
+基准 stdio 客户端、DeepSeek Harness 和 Codex 各通过 35 项原生应用用例。
+Antigravity Desktop 2.43.1 与 Gemini Neon 通过受限测试适配器完成了 3 项 AppKit 用例，
+包括读取 Antigravity 转存的 PNG 截图、按钮移动后的旧引用恢复及多行 Unicode 精确输入。
+测试范围和待验项见[实机验收记录](./macos-desktop-acceptance.md#client-matrix--客户端实测矩阵)。
+
 ## P5 first connection / P5 首次接入
 
 Run `desk-pilot-mcp self-test --json` before connecting a client. The acceptance check starts
@@ -87,9 +101,9 @@ for archive verification and first-run steps.
 
 ## Compatibility matrix / 兼容性矩阵
 
-The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract, and P2 adds opaque `snapshot_id` binding, session-monotonic `@eN` refs, and live pre-dispatch target verification documented in [tool-contract.md](./tool-contract.md). P2 protocol behavior is verified on the isolated `demo` desktop via Rust stdio E2E and `tests/dsh-smoke.mjs` across two restarts, while live-dispatch verification branches are verified only with in-memory `MockBackend` unit tests (`dry_run: false`). Native macOS live verification, agent vision, and real desktop actions remain unverified for every row.
+The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2026-12-27. It was run against local debug revision `ce1e065` plus the demo changes, SHA-256 `1d99b4014659a0ff15d95c7a351bf4b517a4de1ba1c6a575abb8e19f92111252`. P1 adds the structured result and recovery contract, and P2 adds opaque `snapshot_id` binding, session-monotonic `@eN` refs, and live pre-dispatch target verification documented in [tool-contract.md](./tool-contract.md). P2 protocol behavior is verified on the isolated `demo` desktop via Rust stdio E2E and `tests/dsh-smoke.mjs` across two restarts, while live-dispatch verification branches are verified only with in-memory `MockBackend` unit tests (`dry_run: false`). The P6 section above records subsequent native macOS and agent verification.
 
-下表记录 2026-12-27 在 macOS 26.5.2 上通过 stdio 观察到的 P0 基线。P1 新增的结构化返回值和错误恢复契约，以及 P2 新增的不透明 `snapshot_id`、会话单调 `@eN` 引用与派发前复核见[工具契约](./tool-contract.md)。其中 P2 的协议流程已在隔离 `demo` 桌面上通过 Rust stdio E2E 与 `tests/dsh-smoke.mjs` 两轮重启验证，真实派发分支的复核逻辑仅在内存 `MockBackend`（`dry_run: false`）单元测试下验证；原生 macOS 实机复核、模型识图与真实桌面操作在各行中均仍待单独验证。
+下表记录 2026-12-27 在 macOS 26.5.2 上通过 stdio 观察到的 P0 基线。P1 新增的结构化返回值和错误恢复契约，以及 P2 新增的不透明 `snapshot_id`、会话单调 `@eN` 引用与派发前复核见[工具契约](./tool-contract.md)。其中 P2 的协议流程已在隔离 `demo` 桌面上通过 Rust stdio E2E 与 `tests/dsh-smoke.mjs` 两轮重启验证，真实派发分支的复核逻辑仅在内存 `MockBackend`（`dry_run: false`）单元测试下验证；后续原生 macOS 和 Agent 验收结果见上方 P6 记录。
 
 | Client / 客户端 | Discovery / 工具发现 | Demo calls / 模拟调用 | Images / 图片传输 |
 |---|---|---|---|
@@ -102,7 +116,7 @@ The matrix below records the P0 baseline observed on macOS 26.5.2 via stdio on 2
 - DSH registered the tools in its in-memory native registry. Codex used an ephemeral thread in a temporary home. Both returned a useful error for a missing UI snapshot, recovered on the same connection, and delivered byte-identical synthetic images for identical requests. Neither run involved a model turn.
 - Antigravity ACP wrote ten tool schemas to an isolated cache before requesting authentication. Claude Code reported Connected and its stdio tool list contained ten entries. These checks do not establish tool execution.
 - DSH 使用内存工具注册表，Codex 使用临时目录和临时线程。两者都能在缺少 UI 快照的错误后继续调用，且同一请求的模拟图像字节一致。测试没有调用大模型。
-- Antigravity ACP 在要求登录前已写出 10 个工具定义。Claude Code 的连接检查返回了 10 个工具。两者的实际工具调用仍待验证。
+- Antigravity ACP 在要求登录前已写出 10 个工具定义。Claude Code 的连接检查返回了 10 个工具。
 
 ## Isolated checks / 隔离验证
 

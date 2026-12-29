@@ -133,6 +133,13 @@ Use `take_screenshot` to check that the client actually shows an orange button.
 `dry_run: true` 和中心位于 (250, 320) 的 Submit 按钮。携带对应引用和快照调用 `click_ref`
 应返回该计划坐标。再用 `take_screenshot` 确认客户端确实显示了橙色按钮。
 
+If a newly configured server is missing in Antigravity Desktop, quit and reopen Antigravity.
+On Desktop 2.43.1, reloading the window and starting a new conversation left the previous
+server list in use. Check the MCP server list under Plugins → Installed after reopening.
+
+如果 Antigravity 桌面端未显示新增服务，请完全退出并重新打开。2.43.1 的实测中，
+刷新窗口和新开对话仍使用旧服务列表。重新打开后，在「插件 → 已安装」中确认 MCP 服务。
+
 | `config <client> --mode` | Service / 服务 | Effect / 行为 |
 |---|---|---|
 | `demo` (default / 默认) | `desk_pilot_demo` | Synthetic data only / 只读模拟数据，不接触真实桌面 |
