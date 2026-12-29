@@ -199,3 +199,37 @@ AppKit fixture. Its 35-case TextEdit, Finder and Safari suite remains pending.
 
 原生调用记录核对了三项工具的结果。Antigravity 桌面端本轮覆盖 AppKit 测试窗口。
 TextEdit、Finder 和 Safari 的 35 项套件仍待在该客户端实测。
+
+## Antigravity direct connection / Antigravity 直连
+
+Antigravity Desktop 2.43.1 and Gemini Neon connected directly to the native stdio server
+at revision `76a7fa7` on macOS 26.5.2. The agent read the correct five-digit code from
+the returned PNG. When window geometry was still changing as Stage Manager brought the test
+window forward, `click_ref` returned `target_changed`. The two temporary windows both recorded
+zero clicks. The run ended before typing.
+
+Antigravity Desktop 2.43.1 与 Gemini Neon 在 macOS 26.5.2 上直连 `76a7fa7` 的原生 stdio
+服务，识别出 PNG 中正确的五位数字。台前调度展开测试窗口时，窗口几何仍在变化，
+`click_ref` 返回 `target_changed`。两个临时窗口的点击数都为零，本轮在输入前结束。
+
+When activating a collapsed app, the fix gives WindowServer and Accessibility a short window
+to agree on the bounds. The AppKit regression reads a reference while the target is collapsed,
+expands it during the click, and checks both applications' click counts. The native suite passed
+32 checks. The missing-permission case was skipped because Accessibility was granted.
+After reloading the fixed server, Antigravity read the tree, refocused and clicked the intended
+button once, and typed two lines of Chinese and emoji. The fixture confirmed the exact text
+and zero clicks in the second window.
+
+修复后，激活折叠应用时会在限定时间内等待窗口服务与辅助功能的边界一致。AppKit 回归用例
+在折叠时读取引用，点击时展开窗口，并核对两个应用的点击次数。原生套件实测通过 32 项，
+缺少辅助功能权限用例因已授权而跳过。重载修复后的服务，Antigravity 直连读树、恢复焦点、
+点击目标按钮一次，并输入两行中文和表情符号。测试窗口记录的文本完全一致，第二窗口点击数为零。
+
+After the temporary MCP process stopped between calls, Antigravity started a new process
+and read the same editor with a fresh snapshot. The previous process's snapshot returned
+`snapshot_mismatch`. The fixture confirmed the editor contents and click counts were
+unchanged. The 35-case TextEdit, Finder and Safari suite remains pending in Antigravity.
+
+在两次调用之间结束临时 MCP 进程后，Antigravity 启动了新进程并用新快照读回编辑器。
+旧进程的快照返回 `snapshot_mismatch`，测试窗口确认文本和点击次数都保持原样。
+Antigravity 上的 TextEdit、Finder 和 Safari 共 35 项套件仍待实测。

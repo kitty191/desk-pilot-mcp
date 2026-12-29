@@ -124,6 +124,14 @@ reports whether the clipboard was restored with `clipboard_restored`. Restoratio
 动作结果；`click_ref` 同时返回 `snapshot_id`。`type_text` 用 `clipboard_restored` 报告剪贴板
 是否已恢复，该恢复是尽力而为。
 
+On macOS with Stage Manager, `take_screenshot` can return an app's collapsed thumbnail with
+a `warning`. If the task permits bringing the app to the foreground, call `focus_app` with
+the same `app_name` and capture again. Confirm the expanded image before using its coordinates.
+
+macOS 启用台前调度时，`take_screenshot` 可能返回应用缩略图，并在 `warning` 中提示。
+如果任务允许切换前台，用相同的 `app_name` 调用 `focus_app` 后重新截图。确认图像中是
+展开后的窗口，再使用图中的坐标。
+
 Keyboard requests share the server's writer lock through cleanup. The server checks the active
 application before each direct character, paste, hotkey and optional Enter. On focus loss, check
 for partial input. The OS can still switch fields or windows in the same application. Cancellation

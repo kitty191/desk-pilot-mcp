@@ -140,6 +140,15 @@ server list in use. Check the MCP server list under Plugins → Installed after 
 如果 Antigravity 桌面端未显示新增服务，请完全退出并重新打开。2.43.1 的实测中，
 刷新窗口和新开对话仍使用旧服务列表。重新打开后，在「插件 → 已安装」中确认 MCP 服务。
 
+If a client still exposes an older tool schema after an upgrade, check the executable path in
+that client's configuration. Run `self-test --json` using that exact path, then use the latest
+build's absolute path in the entry and restart the client. For example, the current `click_ref`
+schema includes the optional `snapshot_id` field.
+
+升级后若客户端仍显示旧工具参数，请检查该客户端配置里的程序路径。用该路径执行
+`self-test --json`，将配置指向最新构建的绝对路径后重启客户端。当前 `click_ref`
+的参数中包含可选的 `snapshot_id`。
+
 | `config <client> --mode` | Service / 服务 | Effect / 行为 |
 |---|---|---|
 | `demo` (default / 默认) | `desk_pilot_demo` | Synthetic data only / 只读模拟数据，不接触真实桌面 |
