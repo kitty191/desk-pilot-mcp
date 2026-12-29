@@ -134,8 +134,8 @@ async function startServer(extra = []) {
   }
 }
 
-function buildFixture() {
-  const name = `DeskPilotP6${process.pid}`
+function buildFixture(suffix = '') {
+  const name = `DeskPilotP6${process.pid}${suffix}`
   const bundle = join(temp, name + '.app', 'Contents')
   const command = join(bundle, 'MacOS', name)
   mkdirSync(join(bundle, 'MacOS'), { recursive: true })
@@ -323,6 +323,49 @@ async function runFixture(read, info) {
     assert.equal((await read('focus_app', { app_name: app.name })).app.pid, pid)
     await ensureTarget()
   })
+  if (!needsLive) {
+    const peerApp = buildFixture('Peer')
+    const peer = processLines(peerApp.command, [])
+    try {
+      const { pid: peerPid } = await peer.next()
+      const peerState = async () => {
+        peer.send('state')
+        return peer.next()
+      }
+      await until(peerState, state => state.active && state.window === mainName,
+        'The second fixture application did not activate', 6000)
+      let collapsed = false
+      const deadline = performance.now() + 1500
+      do {
+        checkInterrupted()
+        collapsed = (await owned()).some(window => window.is_stage_manager_thumbnail)
+        if (!collapsed) await pause(55)
+      } while (!collapsed && performance.now() < deadline)
+      if (!collapsed) {
+        outcomes.push({ name: 'Click a reference after Stage Manager expands the window', status: 'skipped',
+          reason: 'Stage Manager did not collapse the background fixture' })
+      } else {
+        await task('Click a reference after Stage Manager expands the window', null, async () => {
+          const before = await local()
+          const ref = locate(await tree(), 'P6 Submit')
+          assert.equal((await read('get_system_info')).frontmost_app?.pid, peerPid)
+          const result = await read('click_ref', ref)
+          assert.equal(result.clicked, true)
+          assert.equal(result.refocused, true)
+          await until(() => ensureTarget(), state => state.mainClicks === before.mainClicks + 1,
+            'The reopened fixture did not receive exactly one click')
+          assert.equal((await local()).secondClicks, before.secondClicks)
+          const other = await peerState()
+          assert.equal(other.mainClicks + other.secondClicks, 0)
+        })
+      }
+    } finally {
+      await peer.stop()
+      await read('focus_app', { app_name: app.name })
+      await until(local, state => state.active && state.window === mainName,
+        'The original fixture did not regain focus', 6000)
+    }
+  }
   await task('Click the unique Submit and observe one native action', needsLive, async () => {
     const ref = locate(await tree(), 'P6 Submit')
     const before = await ensureTarget()

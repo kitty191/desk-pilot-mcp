@@ -15,7 +15,9 @@ use crate::platform::{
     looks_like_stage_manager_thumbnail, select_best_window_index,
 };
 use crate::safety::{ModifierKey, NormalizedHotkey};
-use crate::ui_tree::{RawUiNode, identity_scan_depth};
+use crate::ui_tree::{
+    RawUiNode, WINDOW_BOUNDS_TOLERANCE, identity_scan_depth, rects_within_tolerance,
+};
 
 // ---------------------------------------------------------------------------
 // Minimal, RAII-managed macOS CoreFoundation / CoreGraphics / Accessibility /
@@ -713,8 +715,24 @@ unsafe fn ax_get_bounds(element: AXUIElementRef) -> Rect {
     }
 }
 
-/// Raises and unminimizes an application's main window via Accessibility so Stage Manager
-/// brings it onto the active desktop stage cleanly.
+fn ax_preferred_window(app: AXUIElementRef) -> Option<CfOwned> {
+    unsafe { ax_copy_attr(app, "AXFocusedWindow") }
+        .or_else(|| unsafe { ax_copy_attr(app, "AXMainWindow") })
+        .or_else(|| {
+            let arr = unsafe { ax_copy_attr(app, "AXWindows") }?;
+            if unsafe {
+                CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
+            } {
+                let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
+                if !first.is_null() {
+                    return CfOwned::new(unsafe { CFRetain(first) });
+                }
+            }
+            None
+        })
+}
+
+/// Raises and unminimizes an application's main window via Accessibility.
 fn ax_raise_app_windows(pid: u32) {
     if !unsafe { AXIsProcessTrusted() } {
         return;
@@ -727,22 +745,7 @@ fn ax_raise_app_windows(pid: u32) {
         ax_set_attr(ax_app.as_ptr(), "AXFrontmost", kCFBooleanTrue);
     }
 
-    let target_win = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
-        .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
-        .or_else(|| {
-            let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
-            if unsafe {
-                CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
-            } {
-                let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
-                if !first.is_null() {
-                    return CfOwned::new(unsafe { CFRetain(first) });
-                }
-            }
-            None
-        });
-
-    if let Some(win) = target_win {
+    if let Some(win) = ax_preferred_window(ax_app.as_ptr()) {
         unsafe {
             if ax_get_bool(win.as_ptr(), "AXMinimized") == Some(true) {
                 ax_set_attr(win.as_ptr(), "AXMinimized", kCFBooleanFalse);
@@ -1065,6 +1068,7 @@ impl MacOsBackend {
     }
 
     fn activate_and_verify_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
+        let starts_collapsed = self.has_stage_manager_window(pid);
         let info = ns_activate_running_pid(pid).ok_or_else(|| {
             PlatformError::NotFound(format!("No running macOS application found with pid {pid}"))
         })?;
@@ -1077,26 +1081,15 @@ impl MacOsBackend {
             if let Ok(Some(front)) = self.get_frontmost_app()
                 && front.pid == pid
             {
-                // If macOS Stage Manager is actively expanding this app's window from the left
-                // thumbnail strip, wait briefly (up to 350ms) for the window bounds to settle.
-                let settle_deadline = Instant::now() + Duration::from_millis(350);
-                while Instant::now() < settle_deadline {
-                    let shrunk = self
-                        .query_windows(true)
-                        .ok()
-                        .and_then(|wins| {
-                            wins.into_iter().filter(|w| w.pid == pid).max_by(|a, b| {
-                                (a.bounds.width * a.bounds.height)
-                                    .total_cmp(&(b.bounds.width * b.bounds.height))
-                            })
-                        })
-                        .is_some_and(|w| looks_like_stage_manager_thumbnail(w.bounds));
-                    if !shrunk {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(35));
+                if !starts_collapsed && !self.has_stage_manager_window(pid) {
+                    return Ok(front);
                 }
-                return Ok(front);
+                self.wait_for_expanded_window(pid, deadline);
+                if let Ok(Some(front)) = self.get_frontmost_app()
+                    && front.pid == pid
+                {
+                    return Ok(front);
+                }
             }
 
             let now = Instant::now();
@@ -1122,6 +1115,37 @@ impl MacOsBackend {
         }
     }
 
+    fn has_stage_manager_window(&self, pid: u32) -> bool {
+        self.query_windows(true).is_ok_and(|windows| {
+            let mut owned = windows.iter().filter(|window| window.pid == pid).peekable();
+            owned.peek().is_some()
+                && owned.all(|window| looks_like_stage_manager_thumbnail(window.bounds))
+        })
+    }
+
+    fn wait_for_expanded_window(&self, pid: u32, focus_deadline: Instant) {
+        let deadline = focus_deadline.min(Instant::now() + Duration::from_millis(650));
+        let Some(ax_app) = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) }) else {
+            return;
+        };
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 0.1) };
+        // WindowServer can show an intermediate frame after the application becomes frontmost.
+        // Compare against the current AX window before treating the animation as finished.
+        while Instant::now() < deadline {
+            if let Ok(windows) = self.query_windows(true)
+                && let Some(window) = windows.iter().find(|window| window.pid == pid)
+                && !looks_like_stage_manager_thumbnail(window.bounds)
+                && let Some(ax_window) = ax_preferred_window(ax_app.as_ptr())
+            {
+                let bounds = unsafe { ax_get_bounds(ax_window.as_ptr()) };
+                if rects_within_tolerance(window.bounds, bounds, WINDOW_BOUNDS_TOLERANCE) {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(35));
+        }
+    }
+
     fn read_raw_ui_tree_for_identity(
         &self,
         target: AppIdentity,
@@ -1138,21 +1162,7 @@ impl MacOsBackend {
         unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
 
         // Prefer focused window, then main window, then first AXWindows item, then app element.
-        let root_window = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
-            .or_else(|| unsafe { ax_copy_attr(ax_app.as_ptr(), "AXMainWindow") })
-            .or_else(|| {
-                let arr = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXWindows") }?;
-                if unsafe {
-                    CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID()
-                        && CFArrayGetCount(arr.as_ptr()) > 0
-                } {
-                    let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
-                    if !first.is_null() {
-                        return CfOwned::new(unsafe { CFRetain(first) });
-                    }
-                }
-                None
-            });
+        let root_window = ax_preferred_window(ax_app.as_ptr());
 
         let scan_depth = identity_scan_depth(max_depth);
         let mut visit_budget = max_nodes.saturating_mul(25).max(3000);

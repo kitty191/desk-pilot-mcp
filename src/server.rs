@@ -1419,6 +1419,8 @@ impl DeskPilotServer {
 
     /// Capture the primary screen, a logical region, or an application's main window.
     /// The response contains an image block followed by metadata with logical coordinate conversion.
+    /// If the metadata warns about a Stage Manager thumbnail, focus the target app and capture again
+    /// when authorized. Check that the new image contains the expanded window before using its coordinates.
     /// If the client cannot render images, use get_ui_tree or stop instead of guessing coordinates.
     #[tool(
         name = "take_screenshot",
