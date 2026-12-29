@@ -208,7 +208,8 @@ export async function runNativeApps({
     ['CJK punctuation', '（测试）、「完成」；下一步。', 'clipboard'],
     ['mixed direction text', 'English العربية עברית 42', 'clipboard'],
     ['Cyrillic and Greek', 'Привет κόσμε'],
-    ['combining diacritics on Chinese pinyin', 'lu\u0308\u0300 se\u0300'],
+    // Start with a capital so TextEdit's automatic capitalization preserves the sample.
+    ['combining diacritics on Chinese pinyin', 'Lu\u0308\u0300 se\u0300'],
     ['an internal blank line', '开始\n\n完成 🚀', 'clipboard'],
   ]
 
