@@ -178,6 +178,8 @@ Common codes and recovery actions:
   and pick a fresh `ref_id` (and `snapshot_id`). Do not blindly fall back to stale coordinates.
 - `element_disabled`: Call `get_ui_tree` again to verify whether the control is enabled, or select
   a different enabled control.
+- `focus_not_confirmed` (macOS): Ask the user to bring the intended window forward. Read the
+  UI tree again and verify the window before clicking or typing.
 - `blocked_app`, `failsafe_triggered`, `safety_state_unknown`: Stop immediately. Do not disable
   safety policy or bypass protections.
 - `invalid_arguments`, `permission_denied`, `rate_limited`, `out_of_bounds`, `no_displays`,
@@ -190,6 +192,8 @@ Common codes and recovery actions:
   `target_changed`：重新调用 `get_ui_tree`，核对目标角色、标签与窗口状态后选取新 `ref_id`
   （与 `snapshot_id`），不要在验证失败后盲目改点旧坐标。
 - `element_disabled`：重新调用 `get_ui_tree` 确认控件是否已启用，或改选其他可用控件。
+- `focus_not_confirmed`（macOS）：请用户把目标窗口切到前台。重新读取界面树并核对窗口，
+  再执行点击或输入。
 - `blocked_app`、`failsafe_triggered`、`safety_state_unknown`：立即停止操作，不要尝试关闭或
   绕过安全护栏。
 - `invalid_arguments`、`permission_denied`、`rate_limited`、`out_of_bounds`、`no_displays`、

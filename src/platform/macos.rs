@@ -1078,37 +1078,41 @@ impl MacOsBackend {
         let mut last_retry = Instant::now();
 
         loop {
-            if let Ok(Some(front)) = self.get_frontmost_app()
+            let mut frontmost = self.get_frontmost_app().ok().flatten();
+            if let Some(front) = &frontmost
                 && front.pid == pid
             {
                 if !starts_collapsed && !self.has_stage_manager_window(pid) {
-                    return Ok(front);
+                    return Ok(front.clone());
                 }
                 self.wait_for_expanded_window(pid, deadline);
-                if let Ok(Some(front)) = self.get_frontmost_app()
+                frontmost = self.get_frontmost_app().ok().flatten();
+                if let Some(front) = &frontmost
                     && front.pid == pid
                 {
-                    return Ok(front);
+                    return Ok(front.clone());
                 }
             }
 
             let now = Instant::now();
             if now >= deadline {
-                let actual = self
-                    .get_frontmost_app()
-                    .ok()
-                    .flatten()
-                    .map(|a| format!("'{}' (pid {})", a.name, a.pid))
-                    .unwrap_or_else(|| "unknown".to_string());
-                return Err(PlatformError::OsError(format!(
-                    "Requested activation of '{}' (pid {pid}), but frontmost application remained {actual}.",
-                    info.localized_name
-                )));
+                return Err(PlatformError::FocusNotConfirmed {
+                    target: info.localized_name,
+                    pid,
+                    observed: frontmost
+                        .map(|app| format!("'{}' (pid {})", app.name, app.pid))
+                        .unwrap_or_else(|| "unknown".to_string()),
+                });
             }
 
             if now.saturating_duration_since(last_retry) >= Duration::from_millis(250) {
                 last_retry = now;
-                let _ = ns_activate_running_pid(pid);
+                if ns_activate_running_pid(pid).is_none() {
+                    return Err(PlatformError::NotFound(format!(
+                        "Application '{}' (pid {pid}) exited during activation.",
+                        info.localized_name
+                    )));
+                }
                 ax_raise_app_windows(pid);
             }
             thread::sleep(Duration::from_millis(30));

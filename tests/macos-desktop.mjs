@@ -166,7 +166,8 @@ async function task(name, blocked, run) {
   } catch (error) {
     outcomes.push({
       name, status: 'failed', ms: Math.round(performance.now() - start),
-      reason: error instanceof assert.AssertionError ? error.message.slice(0, 400) : error.code || error.message,
+      code: error.code,
+      reason: String(error.message ?? error).slice(0, 400),
     })
     if (error instanceof UnsafeState && !cleaningUp) throw error
   }

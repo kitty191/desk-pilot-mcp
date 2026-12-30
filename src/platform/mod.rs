@@ -156,6 +156,13 @@ pub enum PlatformError {
     #[error("Unsupported on this platform: {0}")]
     Unsupported(String),
 
+    #[error("Could not confirm '{target}' (pid {pid}) in the foreground. Observed: {observed}.")]
+    FocusNotConfirmed {
+        target: String,
+        pid: u32,
+        observed: String,
+    },
+
     #[error("OS operation failed: {0}")]
     OsError(String),
 }

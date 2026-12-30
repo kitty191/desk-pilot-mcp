@@ -40,19 +40,28 @@ export async function runNativeApps({
     return (await observer.next()).empty === true
   }
 
-  async function open(target) {
+  async function open(target, { background = false } = {}) {
     if (!preexistingApps.has(target.bundle)) {
       preexistingApps.set(target.bundle, await appCommand('application-state', target))
     }
-    execFileSync('/usr/bin/open', ['-b', target.bundle, target.path], { timeout: 5000 })
+    const options = background ? ['-g'] : []
+    execFileSync('/usr/bin/open', [...options, '-b', target.bundle, target.path], { timeout: 5000 })
     try {
       const window = await until(() => observe(target), state => state.present,
         `Temporary ${target.name} window was not found`, 6000)
       if (target.bundle !== FINDER.bundle && preexistingApps.get(target.bundle).instances.length === 0) {
         launchedApps.set(target.bundle, { target, pid: window.pid })
       }
-      if (!window.focused) await read('focus_app', { app_name: target.bundle })
-      await until(() => observe(target), state => state.focused,
+      // TextEdit can expose the newly opened document before making it the selected window.
+      const selected = target.bundle === TEXTEDIT.bundle && !window.focusedWindow
+        ? await until(() => observe(target), state => state.present && state.focusedWindow && state.pid === window.pid,
+          `Temporary TextEdit document ${target.title} was not selected`, 6000)
+        : window
+      if (!selected.focused) {
+        const activation = await read('focus_app', { app_name: target.bundle })
+        assert.equal(activation.app.pid, window.pid)
+      }
+      await until(() => observe(target), state => state.focused && state.pid === window.pid,
         `Test window ${target.title} did not become active`, 6000)
       if (target.bundle === FINDER.bundle) {
         const active = await activeWindow(target)
@@ -147,6 +156,26 @@ export async function runNativeApps({
     const active = windows.find(window => window.is_frontmost)
     assert.ok(active?.pid === state.pid && active.title === state.title, 'MCP and the observer disagreed on the active test window')
     return active
+  }
+
+  async function waitForStableWindow(target) {
+    const dimensions = ['x', 'y', 'width', 'height']
+    let previous
+    await until(async () => {
+      const state = await observe(target)
+      if (!state.focused || !state.windowBounds) return null
+      const { windows } = await read('list_windows')
+      const active = windows.find(window => window.is_frontmost)
+      if (active?.pid !== state.pid || active.title !== state.title) return null
+      // Match click_ref's AX and WindowServer tolerance while the Stage Manager transition settles.
+      if (!dimensions.every(key => Math.abs(active.bounds[key] - state.windowBounds[key]) <= 4)) return null
+      return active
+    }, current => {
+      const stable = current && previous?.window_id === current.window_id &&
+        dimensions.every(key => current.bounds[key] === previous.bounds[key])
+      previous = current
+      return stable
+    }, `Temporary ${target.name} window geometry did not settle`, 6000)
   }
 
   async function capture(target) {
@@ -271,7 +300,7 @@ export async function runNativeApps({
     let textReady = false
     await task('TextEdit: open two temporary documents and read the focused tree', null, async () => {
       targets.push(spare, text)
-      await open(spare)
+      await open(spare, { background: true })
       await open(text)
       const snapshot = await tree(text)
       assert.ok(snapshot.elements.some(node => node.role === 'TextArea'))
@@ -328,6 +357,7 @@ export async function runNativeApps({
     await task('Safari: open local form and verify the control tree', null, async () => {
       targets.push(page)
       await open(page)
+      await waitForStableWindow(page)
       const snapshot = await tree(page)
       reference(snapshot, 'P6 Submit form')
       reference(snapshot, 'P6 Move submit')
