@@ -123,6 +123,10 @@ impl ToolError {
                 "unsupported_platform",
                 "Check get_system_info for native backend availability. Use demo for testing.",
             ),
+            Self::Platform(PlatformError::FocusNotConfirmed { .. }) => (
+                "focus_not_confirmed",
+                "Ask the user to bring the intended window to the foreground. Re-read get_ui_tree and verify the window before sending input.",
+            ),
             Self::Platform(PlatformError::OsError(_)) => (
                 "platform_error",
                 "Inspect the current UI and permissions before any further input.",
@@ -139,5 +143,33 @@ impl ToolError {
         CallToolResult::structured_error(json!({
             "code": code, "message": self.to_string(), "next_step": next_step
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unconfirmed_focus_reports_the_observed_app_and_recovery() {
+        let result = ToolError::from(PlatformError::FocusNotConfirmed {
+            target: "TextEdit".into(),
+            pid: 42,
+            observed: "'Other App' (pid 71)".into(),
+        })
+        .result();
+
+        assert_eq!(result.is_error, Some(true));
+        let details = result.structured_content.unwrap();
+        assert_eq!(details["code"], "focus_not_confirmed");
+        let message = details["message"].as_str().unwrap();
+        assert!(message.contains("'TextEdit' (pid 42)"));
+        assert!(message.contains("'Other App' (pid 71)"));
+        assert!(
+            details["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("get_ui_tree")
+        );
     }
 }

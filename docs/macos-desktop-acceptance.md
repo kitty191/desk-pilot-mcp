@@ -70,6 +70,17 @@ TextEdit 用例还会比对两份文件的落盘内容。测试结束会关闭�
 都会执行清理。测试程序、编译缓存、页面和数据都放在本轮专用临时目录，退出时删除。
 所有保存操作针对临时目录里的文件。
 
+For the TextEdit test, the first document opens in the background so the suite can exercise
+`focus_app`. It waits for TextEdit to select that exact document and verifies its window and
+process before sending any input. A refused activation is reported with the observed foreground app.
+Before taking the first Safari reference, the suite waits for the active window's geometry to
+settle and agree with Accessibility, including when Stage Manager animates it into view.
+
+TextEdit 验收先在后台打开第一份文档，用于覆盖 `focus_app`。脚本等 TextEdit 选中该文档，
+确认窗口和进程后才发送输入。系统未确认切换时，回报实际观察到的前台应用。
+Safari 验收会先等活动窗口的几何稳定且与辅助功能报告一致，再读取首个引用，以覆盖台前调度
+的展开过程。
+
 Run the following trials after recording the fixture baseline. Use a new session with the
 intended client. Record the app version, macOS version, client, server revision, permissions,
 expected state and observed state. Repeat each trial with a fresh temporary target.

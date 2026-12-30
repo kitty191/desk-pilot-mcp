@@ -935,6 +935,7 @@ impl DeskPilotServer {
     }
 
     /// Bring a target application to the foreground, optionally launching it if closed.
+    /// If macOS does not confirm activation, ask the user to bring the intended window forward.
     /// Re-read the UI state after focus changes because cached accessibility refs may be stale.
     #[tool(
         name = "focus_app",

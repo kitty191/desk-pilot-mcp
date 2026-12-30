@@ -46,7 +46,7 @@ func identity(_ node: AXUIElement) -> String {
     return ""
 }
 
-func center(_ node: AXUIElement) -> [String: Double]? {
+func bounds(_ node: AXUIElement) -> CGRect? {
     guard let pos = attribute(node, "AXPosition"), CFGetTypeID(pos) == AXValueGetTypeID(),
           let size = attribute(node, "AXSize"), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
     var point = CGPoint.zero
@@ -54,7 +54,12 @@ func center(_ node: AXUIElement) -> [String: Double]? {
     guard AXValueGetValue(pos as! AXValue, .cgPoint, &point),
           AXValueGetValue(size as! AXValue, .cgSize, &extent),
           extent.width > 0, extent.height > 0 else { return nil }
-    return ["x": point.x + extent.width / 2, "y": point.y + extent.height / 2]
+    return CGRect(origin: point, size: extent)
+}
+
+func center(_ node: AXUIElement) -> [String: Double]? {
+    guard let rect = bounds(node) else { return nil }
+    return ["x": rect.midX, "y": rect.midY]
 }
 
 // Only report contents for a window or web area with the specified temporary file URL.
@@ -164,6 +169,9 @@ func inspect(_ input: [String: String]) -> [String: Any] {
             "editorFocused": text.flatMap { item in focusedElement.map { CFEqual(item, $0) } } ?? false,
             "value": text.flatMap { attribute($0, "AXValue") as? String } ?? "",
         ]
+        if let rect = bounds(window) {
+            result["windowBounds"] = ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]
+        }
         if bundle == "com.apple.finder" {
             var selected = Set<String>()
             for node in appElements {
