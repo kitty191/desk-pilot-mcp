@@ -182,6 +182,13 @@ cargo build --release --locked
 
 ## Versioned release contents / 版本化发布内容
 
+In GitHub Actions, run the Release workflow manually with the Cargo version tag as its input
+to build and smoke-test all five archives. The run provides the archives and `SHA256SUMS` as
+actions artifacts. Public releases are created by pushing a version tag.
+
+可在 GitHub Actions 手动运行 Release 工作流，将 Cargo 版本标签填入参数，构建并冒烟测试五种
+归档。从该次运行的 artifacts 下载归档及 `SHA256SUMS`。推送版本 tag 后才会公开发布。
+
 A tag matching the Cargo package version, such as `v0.1.0`, starts native CI builds for every
 listed target. CI extracts each archive, checks its files, runs the installed self-test and
 uses an independent Node client to verify discovery and a demo call. GitHub publishes all five archives with generated release
