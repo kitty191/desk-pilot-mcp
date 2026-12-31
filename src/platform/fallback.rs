@@ -119,7 +119,13 @@ impl PlatformBackend for FallbackBackend {
         Err(self.unsupported("mouse_action(drag)"))
     }
 
-    fn scroll(&self, _x: f64, _y: f64, _delta_x: i32, _delta_y: i32) -> Result<(), PlatformError> {
+    fn scroll(
+        &self,
+        _point: Point,
+        _delta_x: i32,
+        _delta_y: i32,
+        _before_event: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), PlatformError> {
         Err(self.unsupported("scroll"))
     }
 

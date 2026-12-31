@@ -1416,6 +1416,7 @@ async fn t09_concurrency_interleaved_reads_read_vs_click_and_two_writes() {
 
         let focus_res = server
             .focus_app(Parameters(FocusAppParams {
+                window_title: None,
                 app_name: "OtherApp".to_string(),
                 launch_if_closed: false,
             }))

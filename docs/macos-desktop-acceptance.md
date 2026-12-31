@@ -282,3 +282,22 @@ returns one error text block and publishes neither a tree snapshot nor an image.
 基准 stdio 随后在读树和截图中传入精确窗口标题，35 项应用用例和 6 项清理检查全部通过。
 Finder 的发现用例也使用了标题过滤。stdio 错误路径回归确认，标题不匹配时只返回一个错误
 文本块，不发布快照或图片。
+
+Antigravity Desktop subsequently called the title-filtered tools directly with a deliberately
+missing Finder title. `list_windows` returned zero windows and `get_ui_tree` returned
+`window_not_confirmed`. The positive Finder and Safari cases remain pending in that client.
+
+随后 Antigravity Desktop 直连调用了两个限定标题的工具，传入一个刻意不存在的 Finder
+窗口标题。`list_windows` 返回零个窗口，`get_ui_tree` 返回 `window_not_confirmed`。
+该客户端的 Finder 和 Safari 正向用例仍待验收。
+
+The updated reference suite switched between two temporary TextEdit windows using exact
+titles. While the second window was focused, it verified that a hotkey and a text request
+addressed to the primary window both failed and that the second document retained its content.
+Safari scrolling passed with the window title and unobscured point checked on dispatch.
+The run passed 34 checks, including cleanup. Seven paste cases were blocked by an occupied
+system clipboard.
+
+更新后的基准套件按精确标题在两个临时 TextEdit 窗口之间切换。备用窗口聚焦时，发给主窗口
+的快捷键和文本输入均被拒绝，备用文档保持原内容。Safari 滚动通过派发前的窗口标题和坐标
+遮挡校验。此次通过 34 项（含清理），7 项粘贴用例因系统剪贴板已有内容而未执行。

@@ -205,6 +205,16 @@ pub trait PlatformBackend: Send + Sync + 'static {
         launch_if_closed: bool,
     ) -> Result<AppIdentity, PlatformError>;
 
+    fn focus_window(&self, _app_name: &str, _title: &str) -> Result<AppIdentity, PlatformError> {
+        Err(PlatformError::Unsupported("focus an exact window".into()))
+    }
+
+    fn focused_window(&self, _pid: u32, _title: &str) -> Result<WindowInfo, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "confirm a focused window".into(),
+        ))
+    }
+
     /// Activates an already-running application by its OS process ID.
     fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError>;
 
@@ -262,7 +272,13 @@ pub trait PlatformBackend: Send + Sync + 'static {
 
     fn mouse_drag(&self, start: Point, end: Point) -> Result<(), PlatformError>;
 
-    fn scroll(&self, x: f64, y: f64, delta_x: i32, delta_y: i32) -> Result<(), PlatformError>;
+    fn scroll(
+        &self,
+        point: Point,
+        delta_x: i32,
+        delta_y: i32,
+        before_event: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), PlatformError>;
 
     /// Consume one character immediately before emitting its event. Never prefetch.
     fn type_text_direct(&self, chars: &mut dyn Iterator<Item = char>) -> Result<(), PlatformError>;
@@ -652,6 +668,54 @@ impl PlatformBackend for MockBackend {
         Ok(self.windows.lock().unwrap().clone())
     }
 
+    fn focused_window(&self, pid: u32, title: &str) -> Result<WindowInfo, PlatformError> {
+        self.windows
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|window| {
+                window.pid == pid
+                    && window.is_frontmost
+                    && !window.is_minimized
+                    && !window.is_stage_manager_thumbnail
+                    && window.window_id != 0
+                    && window.title == title
+            })
+            .cloned()
+            .ok_or(PlatformError::WindowNotConfirmed)
+    }
+
+    fn focus_window(&self, app_name: &str, title: &str) -> Result<AppIdentity, PlatformError> {
+        let app = self
+            .known_apps
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|app| app.matches_query(app_name))
+            .cloned()
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        let mut windows = self.windows.lock().unwrap();
+        let mut matches = windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.pid == app.pid && window.title == title);
+        let index = matches.next().ok_or(PlatformError::WindowNotConfirmed)?.0;
+        if matches.next().is_some() {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
+        let mut window = windows.remove(index);
+        for other in windows.iter_mut() {
+            other.is_frontmost = false;
+        }
+        window.is_frontmost = true;
+        window.is_minimized = false;
+        window.is_stage_manager_thumbnail = false;
+        windows.insert(0, window);
+        drop(windows);
+        *self.frontmost_app.lock().unwrap() = Some(app.clone());
+        Ok(app)
+    }
+
     fn focus_app(
         &self,
         app_name: &str,
@@ -958,11 +1022,20 @@ impl PlatformBackend for MockBackend {
         Ok(())
     }
 
-    fn scroll(&self, x: f64, y: f64, delta_x: i32, delta_y: i32) -> Result<(), PlatformError> {
-        *self.cursor.lock().unwrap() = Point::new(x, y);
+    fn scroll(
+        &self,
+        point: Point,
+        delta_x: i32,
+        delta_y: i32,
+        mut before_event: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), PlatformError> {
+        *self.cursor.lock().unwrap() = point;
+        if before_event.as_mut().is_some_and(|check| !check()) {
+            return Ok(());
+        }
         self.actions.lock().unwrap().push(RecordedAction::Scroll {
-            x,
-            y,
+            x: point.x,
+            y: point.y,
             delta_x,
             delta_y,
         });

@@ -35,6 +35,28 @@ JSON 文本块和 `structuredContent`。截图结果把 `image` 块放在前面�
 - 调用 `get_ui_tree` 或 `take_screenshot` 时同时传入 `app_name` 和 `window_title`。在 macOS 上，应用的焦点窗口必须具有完全匹配的辅助功能标题。没有焦点窗口时检查主窗口。限定窗口截图还要求 WindowServer 中存在唯一的可见窗口，其标题、边界和进程均匹配。
 - 无法确认窗口时，`window_not_confirmed` 仅返回错误。将目标窗口切到前台后，用准确的标题重试。每次要限定范围的读取都需传入标题。
 
+## Focus and send input to a specific window / 聚焦并操作指定窗口
+
+On macOS, pass `app_name` and the exact, case-sensitive `window_title` to
+`focus_app` to select a uniquely titled window in a running application. Then pass
+the same pair to `type_text`, `press_hotkey` or `scroll`. These input calls require
+that window to be focused. Scrolling also checks that the point is inside the
+target window and is unobscured.
+
+The server checks the window before each direct character, paste, hotkey, optional
+Enter and scroll event. `window_not_confirmed` stops further events. Check for
+partial input before retrying. A successful hotkey confirms dispatch to the
+verified starting window. Read the resulting UI to confirm what the app did.
+
+在 macOS 上，调用 `focus_app` 时传入 `app_name` 和完全匹配的 `window_title`，
+可切到已运行应用中标题唯一的窗口。随后把同样的两个参数传给 `type_text`、
+`press_hotkey` 或 `scroll`。输入要求该窗口已获得焦点，滚动还要求坐标位于
+目标窗口内且无遮挡。
+
+发送每个直接输入字符、粘贴、快捷键、可选回车和滚动事件前，服务都会复核窗口。
+收到 `window_not_confirmed` 后会停止后续事件。重试前请检查已经生效的输入。
+快捷键成功表示已向核验过的起始窗口派发，应用的实际结果需再次读取界面确认。
+
 ## UI reference lifecycle & verification / UI 引用生命周期与派发前复核
 
 - **Session-monotonic refs & opaque `snapshot_id`**: Every `get_ui_tree` call publishes a new
@@ -143,9 +165,10 @@ macOS 启用台前调度时，`take_screenshot` 可能返回应用缩略图，�
 展开后的窗口，再使用图中的坐标。
 
 Keyboard requests share the server's writer lock through cleanup. The server checks the active
-application before each direct character, paste, hotkey and optional Enter. On focus loss, check
-for partial input. The OS can still switch fields or windows in the same application. Cancellation
-cannot retract an event already sent. Separate server processes do not share this lock.
+application before each direct character, paste, hotkey and optional Enter. When a title is
+provided, the server also checks the focused window. Check the intended field before input
+and inspect for partial input after focus loss. Cancellation cannot retract an event already
+sent. Separate server processes do not share this lock.
 
 Editors can transform direct keystrokes through capitalization, substitution or other automatic
 text features. To insert an exact literal in such an editor, request `mode: "clipboard"` and
@@ -158,8 +181,8 @@ means temporary text might remain. Inspect both the clipboard and the target bef
 External clipboard writes and forced process termination can still race cleanup.
 
 键盘请求在清理完成前持有当前服务进程的写锁。直接输入每个字符、粘贴、快捷键和可选回车之前，
-都会复核前台应用。焦点变化时应检查已输入的部分。同一应用内仍可能切换窗口或输入框，已发送的
-事件无法撤回。不同服务进程不共享写锁。
+都会复核前台应用。传入标题时还会复核焦点窗口。输入前请确认输入框，焦点变化时请检查
+已经生效的输入。不同服务进程各自持有写锁，已发出的事件无法撤回。
 
 编辑器可能对直接输入应用自动大写、替换或其他文本处理。需要原样写入时，在这类编辑器中显式使用
 `mode: "clipboard"` 并核对输入结果。例如 TextEdit 可能在直接输入时自动大写首词。

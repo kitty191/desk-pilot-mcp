@@ -98,8 +98,8 @@ export async function runNativeApps({
       assert.notEqual(target.windowID, undefined, 'Finder test window was not registered')
       assert.equal((await activeWindow(target)).window_id, target.windowID)
     }
-    await guard(target, check)
-    return read('press_hotkey', { app_name: target.bundle, keys })
+    const state = await guard(target, check)
+    return read('press_hotkey', { app_name: target.bundle, window_title: state.title, keys })
   }
 
   async function type(target, text, mode) {
@@ -107,8 +107,8 @@ export async function runNativeApps({
     if (mode === 'clipboard' && !await clipboardEmpty()) {
       throw new UnsafeState('Clipboard changed before the TextEdit test')
     }
-    await guard(target, state => state.editorFocused)
-    return read('type_text', { app_name: target.bundle, text, mode })
+    const state = await guard(target, state => state.editorFocused)
+    return read('type_text', { app_name: target.bundle, window_title: state.title, text, mode })
   }
 
   async function tree(target) {
@@ -302,6 +302,7 @@ export async function runNativeApps({
       targets.push(spare, text)
       await open(spare, { background: true })
       await open(text)
+      await waitForStableWindow(text)
       const snapshot = await tree(text)
       assert.ok(snapshot.elements.some(node => node.role === 'TextArea'))
       textReady = true
@@ -329,11 +330,19 @@ export async function runNativeApps({
       })
     }
     await task('TextEdit: switch to the second document and back without edits', !textReady && 'Temporary editor unavailable', async () => {
-      const before = (await guard(text)).value
-      await open(spare)
+      const primary = await guard(text)
+      const secondary = await observe(spare)
+      assert.ok(secondary.present && secondary.pid === primary.pid)
+      const focus = target => read('focus_app', { app_name: target.bundle, window_title: target.title })
+      await focus({ ...spare, title: secondary.title })
       assert.equal((await guard(spare)).value, original)
-      await open(text)
-      assert.equal((await guard(text)).value, before)
+      const wrongWindow = { app_name: text.bundle, window_title: primary.title }
+      await assert.rejects(() => read('press_hotkey', { ...wrongWindow, keys: ['x'] }), { code: 'window_not_confirmed' })
+      await assert.rejects(() => read('type_text', { ...wrongWindow, text: 'wrong window' }), { code: 'window_not_confirmed' })
+      assert.equal((await guard(spare)).value, original)
+      await focus({ ...text, title: primary.title })
+      assert.equal((await guard(text)).value, primary.value)
+      assert.equal(readFileSync(spare.path, 'utf8'), original)
     })
     await task('TextEdit: capture the temporary document window', !textReady && 'Temporary editor unavailable', () => capture(text))
 
@@ -416,18 +425,18 @@ export async function runNativeApps({
       const { bounds } = await activeWindow(page)
       const before = await observe(page, scrollLabel)
       assert.equal(before.value, '0')
-      await guard(page)
+      const state = await guard(page)
       const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height * 0.65 }
-      await read('scroll', { ...point, delta_x: 0, delta_y: -300 })
+      await read('scroll', { ...point, delta_x: 0, delta_y: -300, app_name: page.bundle, window_title: state.title })
       await until(() => observe(page, scrollLabel), state => Number(state.value) > 32,
         'The local page did not scroll after the MCP call')
     })
     await task('Safari: scroll back to the beginning of the local page', !safariReady && 'Local Safari form unavailable', async () => {
       const { bounds } = await activeWindow(page)
       assert.ok(Number((await observe(page, scrollLabel)).value) > 32)
-      await guard(page)
+      const state = await guard(page)
       const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height * 0.65 }
-      await read('scroll', { ...point, delta_x: 0, delta_y: 600 })
+      await read('scroll', { ...point, delta_x: 0, delta_y: 600, app_name: page.bundle, window_title: state.title })
       await until(() => observe(page, scrollLabel), state => state.value === '0', 'The local page did not return to the top')
     })
   } finally {

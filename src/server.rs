@@ -58,6 +58,10 @@ pub struct FocusAppParams {
     /// Name of the application to bring to the foreground (e.g. "Safari", "Visual Studio Code", "Notes").
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: String,
+    /// Bring the uniquely titled window of an already-running application to the foreground.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
     /// When true, launches the application if it is not already running. Defaults to false.
     #[serde(default)]
     pub launch_if_closed: bool,
@@ -211,6 +215,14 @@ pub struct MouseActionParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScrollParams {
+    /// Application that must already be in the foreground. Requires window_title.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub app_name: Option<String>,
+    /// Require this exact focused window and a point inside its unobscured area.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
     /// Cursor X coordinate in OS logical screen points before scrolling.
     pub x: f64,
     /// Cursor Y coordinate in OS logical screen points before scrolling.
@@ -251,6 +263,10 @@ pub struct TypeTextParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
+    /// Require this exact window to be focused before and throughout input. Requires app_name.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
 }
 
 /// Parameters for `press_hotkey`.
@@ -265,6 +281,10 @@ pub struct PressHotkeyParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
+    /// Require this exact window to be focused before sending the key. Requires app_name.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
 }
 
 /// Core `desk-pilot-mcp` server implementing `rmcp::ServerHandler`.
@@ -1003,6 +1023,14 @@ impl DeskPilotServer {
         if trimmed.is_empty() {
             return Ok(Self::invalid("app_name must not be empty"));
         }
+        if let Err(message) = validate_window_title(Some(trimmed), params.window_title.as_deref()) {
+            return Ok(Self::invalid(message));
+        }
+        if params.window_title.is_some() && params.launch_if_closed {
+            return Ok(Self::invalid(
+                "window_title requires an already-running application",
+            ));
+        }
         if let Err(err) = check_target_app_allowed(Some(trimmed), None, &self.config) {
             return Ok(Self::tool_err(err));
         }
@@ -1016,6 +1044,7 @@ impl DeskPilotServer {
                 "dry_run": true,
                 "action": "focus_app",
                 "app_name": trimmed,
+                "window_title": params.window_title,
                 "launch_if_closed": params.launch_if_closed,
             })));
         }
@@ -1023,9 +1052,16 @@ impl DeskPilotServer {
         let backend = Arc::clone(&self.backend);
         let app_name = trimmed.to_string();
         let launch_if_closed = params.launch_if_closed;
-        let result =
-            tokio::task::spawn_blocking(move || backend.focus_app(&app_name, launch_if_closed))
-                .await;
+        let window_title = params.window_title;
+        let expected_title = window_title.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if let Some(title) = expected_title {
+                backend.focus_window(&app_name, &title)
+            } else {
+                backend.focus_app(&app_name, launch_if_closed)
+            }
+        })
+        .await;
 
         match result {
             Ok(Ok(identity)) => {
@@ -1035,6 +1071,7 @@ impl DeskPilotServer {
                     "action": "focus_app",
                     "focused": true,
                     "app": identity,
+                    "window_title": window_title,
                 })))
             }
             Ok(Err(err)) => Ok(Self::tool_err(err)),
@@ -1709,8 +1746,40 @@ impl DeskPilotServer {
         Parameters(params): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let pt = Point::new(params.x, params.y);
+        if params.app_name.is_some() != params.window_title.is_some() {
+            return Ok(Self::invalid(
+                "Provide app_name and window_title together for scoped scroll",
+            ));
+        }
         if let Err(err) = self.validate_logical_point(pt).await {
             return Ok(Self::tool_err(err));
+        }
+        let dx = params.delta_x;
+        let dy = params.delta_y;
+        if params.window_title.is_some() {
+            let prepared = match self
+                .prepare_keyboard(params.app_name.as_deref(), params.window_title.as_deref())
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(err) => return Ok(Self::tool_err(err)),
+            };
+            if !self.config.dry_run
+                && let Err(err) = self
+                    .dispatch_keyboard(prepared, move |input| input.scroll(pt, dx, dy))
+                    .await
+            {
+                return Ok(Self::tool_err(err));
+            }
+            return Ok(CallToolResult::structured(json!({
+                "dry_run": self.config.dry_run,
+                "action": "scroll",
+                "ok": true,
+                "x": pt.x,
+                "y": pt.y,
+                "delta_x": dx,
+                "delta_y": dy,
+            })));
         }
         let _mutation_guard = self.mutation_lock.lock().await;
         if let Err(err) = self.enforce_mutation_guardrails().await {
@@ -1730,9 +1799,7 @@ impl DeskPilotServer {
 
         self.record_mutation_committed(None);
         let backend = Arc::clone(&self.backend);
-        let dx = params.delta_x;
-        let dy = params.delta_y;
-        let result = tokio::task::spawn_blocking(move || backend.scroll(pt.x, pt.y, dx, dy)).await;
+        let result = tokio::task::spawn_blocking(move || backend.scroll(pt, dx, dy, None)).await;
         self.record_mutation_committed(None);
 
         match result {
@@ -1771,7 +1838,10 @@ impl DeskPilotServer {
                 "text must not be empty unless press_enter is true",
             ));
         }
-        let prepared = match self.prepare_keyboard(params.app_name.as_deref()).await {
+        let prepared = match self
+            .prepare_keyboard(params.app_name.as_deref(), params.window_title.as_deref())
+            .await
+        {
             Ok(v) => v,
             Err(err) => return Ok(Self::tool_err(err)),
         };
@@ -1783,6 +1853,7 @@ impl DeskPilotServer {
                 "dry_run": true,
                 "action": "type_text",
                 "app_name": params.app_name,
+                "window_title": params.window_title,
                 "requested_mode": params.mode,
                 "effective_mode": effective_mode,
                 "char_count": params.text.chars().count(),
@@ -1834,7 +1905,10 @@ impl DeskPilotServer {
             Err(err) => return Ok(Self::tool_err(err)),
         };
 
-        let prepared = match self.prepare_keyboard(params.app_name.as_deref()).await {
+        let prepared = match self
+            .prepare_keyboard(params.app_name.as_deref(), params.window_title.as_deref())
+            .await
+        {
             Ok(v) => v,
             Err(err) => return Ok(Self::tool_err(err)),
         };
@@ -1843,6 +1917,7 @@ impl DeskPilotServer {
                 "dry_run": true,
                 "action": "press_hotkey",
                 "app_name": params.app_name,
+                "window_title": params.window_title,
                 "keys": normalized.canonical,
             })));
         }
@@ -1963,6 +2038,7 @@ mod tests {
 
         let res = server
             .type_text(Parameters(TypeTextParams {
+                window_title: None,
                 text: "你好，世界🚀".to_string(),
                 mode: TypeTextMode::Auto,
                 press_enter: true,
@@ -2024,6 +2100,7 @@ mod tests {
 
         let failsafe = server
             .type_text(Parameters(TypeTextParams {
+                window_title: None,
                 text: "hello".to_string(),
                 mode: TypeTextMode::Auto,
                 press_enter: false,
@@ -2075,6 +2152,7 @@ mod tests {
         let server = DeskPilotServer::new(ServerConfig::default(), mock.clone());
         let result = server
             .type_text(Parameters(TypeTextParams {
+                window_title: None,
                 text: "hello".to_string(),
                 mode: TypeTextMode::Direct,
                 press_enter: false,
@@ -2174,6 +2252,7 @@ mod tests {
 
         let res = server
             .type_text(Parameters(TypeTextParams {
+                window_title: None,
                 text: "abc".to_string(),
                 mode: TypeTextMode::Direct,
                 press_enter: false,
@@ -2204,6 +2283,7 @@ mod tests {
         });
         let no_refocus = server
             .type_text(Parameters(TypeTextParams {
+                window_title: None,
                 text: "xyz".to_string(),
                 mode: TypeTextMode::Direct,
                 press_enter: false,
@@ -2230,6 +2310,7 @@ mod tests {
         });
         let blocked = server
             .press_hotkey(Parameters(PressHotkeyParams {
+                window_title: None,
                 keys: vec!["cmd".to_string(), "v".to_string()],
                 app_name: None,
             }))
@@ -2240,6 +2321,7 @@ mod tests {
         // focus_app rejection must report 'target application'.
         let focus_blocked = server
             .focus_app(Parameters(FocusAppParams {
+                window_title: None,
                 app_name: "Keychain Access".to_string(),
                 launch_if_closed: true,
             }))

@@ -151,14 +151,14 @@ Serve Options:
 | :--- | :--- | :--- | :--- |
 | `get_system_info` | Read-only | *(none)* | Returns OS, active displays (logical bounds & Retina scale factor), cursor position, frontmost app, and permission state. |
 | `list_windows` | Read-only | `window_title?` | Lists visible onscreen windows with `window_id`, `app_name`, `pid`, `title`, logical `bounds`, `is_minimized`, and `is_frontmost`. |
-| `focus_app` | Action | `app_name`, `launch_if_closed?` | Brings an app to the foreground, optionally launching it if closed. |
+| `focus_app` | Action | `app_name`, `launch_if_closed?`, `window_title?` | Brings an app or its uniquely titled window to the foreground. App-only calls can optionally launch it. |
 | `get_ui_tree` | Read-only | `app_name?`, `window_title?`, `max_depth?` (8), `max_nodes?` (150) | Walks the native Accessibility tree, filters out pure containers/hidden/zero-size elements, and publishes an opaque `snapshot_id` with session-unique monotonic `@eN` refs (not always starting at `@e1`). |
 | `click_ref` | Action | `ref_id`, `snapshot_id?`, `button?` (`left`/`right`), `clicks?` (`1`/`2`) | Clicks a verified `@eN` element from the latest `get_ui_tree` snapshot (optional `snapshot_id` for strict snapshot binding). Live clicks re-verify app, window, target identity, enabled state, visibility, and bounds before dispatch. See [tool-contract.md](./docs/tool-contract.md) for lifecycle and recovery codes (`snapshot_mismatch`, `target_changed`, `element_disabled`). |
 | `take_screenshot` | Read-only | `app_name?`, `window_title?`, `region?` (`{x,y,w,h}`), `max_width?`, `format?` (`jpeg`/`png`) | Captures primary screen, region, or app window; returns MCP `image` block + logical coordinate metadata. |
 | `mouse_action` | Action | `action` (`move`/`click`/`double_click`/`right_click`/`drag`), `x`, `y`, `end_x?`, `end_y?` | Executes mouse operations in OS 1x logical screen points with display bounds checking. |
-| `scroll` | Action | `x`, `y`, `delta_x`, `delta_y` | Moves cursor to logical `(x, y)` and smoothly scrolls by pixel deltas. |
-| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?`, `app_name?` | Inputs UTF-8 text (optionally attempting to focus `app_name` first); `auto` uses clipboard paste for CJK, Emoji, and multiline strings and reports restoration status. |
-| `press_hotkey` | Action | `keys: string[]`, `app_name?` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`), optionally attempting to focus `app_name` first. Rejects invalid keys. |
+| `scroll` | Action | `x`, `y`, `delta_x`, `delta_y`, `app_name?`, `window_title?` | Moves cursor to logical `(x, y)` and smoothly scrolls by pixel deltas. |
+| `type_text` | Action | `text`, `mode?` (`auto`/`clipboard`/`direct`), `press_enter?`, `app_name?`, `window_title?` | Inputs UTF-8 text (optionally attempting to focus `app_name` first); `auto` uses clipboard paste for CJK, Emoji, and multiline strings and reports restoration status. |
+| `press_hotkey` | Action | `keys: string[]`, `app_name?`, `window_title?` | Presses normalized hotkeys (`command`/`meta`/`super` → `cmd`, `option` → `alt`, `control` → `ctrl`), optionally attempting to focus `app_name` first. Rejects invalid keys. |
 
 ---
 
