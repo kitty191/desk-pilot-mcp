@@ -220,7 +220,7 @@ pub struct MouseActionParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ScrollParams {
-    /// Application that must already be in the foreground. Requires window_title.
+    /// Target application. Requires window_title. Without snapshot_id it must already be in the foreground.
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
@@ -228,6 +228,10 @@ pub struct ScrollParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub window_title: Option<String>,
+    /// Latest title-scoped get_ui_tree snapshot. Allows restoring the captured window if another app took focus.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"^[A-Za-z0-9_-]+$"))]
+    pub snapshot_id: Option<String>,
     /// Cursor X coordinate in OS logical screen points before scrolling.
     pub x: f64,
     /// Cursor Y coordinate in OS logical screen points before scrolling.
@@ -1827,7 +1831,9 @@ impl DeskPilotServer {
         Parameters(params): Parameters<ScrollParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let pt = Point::new(params.x, params.y);
-        if params.app_name.is_some() != params.window_title.is_some() {
+        if params.app_name.is_some() != params.window_title.is_some()
+            || (params.snapshot_id.is_some() && params.window_title.is_none())
+        {
             return Ok(Self::invalid(
                 "Provide app_name and window_title together for scoped scroll",
             ));
@@ -1837,25 +1843,41 @@ impl DeskPilotServer {
         }
         let dx = params.delta_x;
         let dy = params.delta_y;
-        if params.window_title.is_some() {
-            let prepared = match self
-                .prepare_keyboard(params.app_name.as_deref(), params.window_title.as_deref())
+        if let Some(title) = params.window_title.as_deref() {
+            let mut prepared = match self
+                .prepare_keyboard(params.app_name.as_deref(), Some(title))
                 .await
             {
                 Ok(prepared) => prepared,
                 Err(err) => return Ok(Self::tool_err(err)),
             };
-            if !self.config.dry_run
-                && let Err(err) = self
+            if let Some(snapshot_id) = params.snapshot_id {
+                let cache = self.ui_cache.lock().unwrap_or_else(|err| err.into_inner());
+                let (app_name, pid, window) =
+                    match cache.scoped_window_at(&snapshot_id, title, (self.clock)()) {
+                        Ok(window) => window,
+                        Err(err) => return Ok(Self::tool_err(err)),
+                    };
+                if let Err(err) = prepared.bind_scroll(snapshot_id, app_name, pid, window, pt) {
+                    return Ok(Self::tool_err(err));
+                }
+            }
+            let refocused = if self.config.dry_run {
+                false
+            } else {
+                match self
                     .dispatch_keyboard(prepared, move |input| input.scroll(pt, dx, dy))
                     .await
-            {
-                return Ok(Self::tool_err(err));
-            }
+                {
+                    Ok((refocused, ())) => refocused,
+                    Err(err) => return Ok(Self::tool_err(err)),
+                }
+            };
             return Ok(CallToolResult::structured(json!({
                 "dry_run": self.config.dry_run,
                 "action": "scroll",
                 "ok": true,
+                "refocused": refocused,
                 "x": pt.x,
                 "y": pt.y,
                 "delta_x": dx,

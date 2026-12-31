@@ -1178,6 +1178,25 @@ impl UiRefCache {
         Ok(())
     }
 
+    pub fn scoped_window_at(
+        &self,
+        snapshot_id: &str,
+        title: &str,
+        now: Instant,
+    ) -> Result<(&str, u32, &WindowSnapshotContext), UiTreeError> {
+        self.ensure_snapshot_current_at(snapshot_id, now, REF_CACHE_TTL)?;
+        let cached = self.snapshot.as_ref().ok_or(UiTreeError::NoSnapshot)?;
+        if cached.window.scoped_title.as_deref() != Some(title)
+            || cached.window.window_id.is_none()
+            || cached.window.window_bounds.is_none()
+        {
+            return Err(UiTreeError::TargetChanged(
+                "Capture a fresh tree scoped to the exact window before using this snapshot for scroll.".into(),
+            ));
+        }
+        Ok((&cached.app_name, cached.pid, &cached.window))
+    }
+
     /// Replaces the cached snapshot (convenience wrapper used by unit tests).
     #[allow(dead_code)]
     pub fn store(&mut self, snapshot: &UiTreeSnapshot) -> Result<UiTreeSnapshot, UiTreeError> {

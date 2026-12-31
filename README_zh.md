@@ -154,7 +154,7 @@ serve 选项：
 | `click_ref` | 操作 | `ref_id`、`snapshot_id?`、`button?`(`left`/`right`)、`clicks?`(`1`/`2`) | 按最新 `get_ui_tree` 快照的 `@eN`（及可选 `snapshot_id`）点击目标；真实点击前实时复核应用、窗口、身份、启用状态、可见性与边界，兼容省略 `snapshot_id` 的旧客户端。引用生命周期与错误码（`snapshot_mismatch`、`target_changed`、`element_disabled`）详见[工具契约](./docs/tool-contract.md)。 |
 | `take_screenshot` | 只读 | `app_name?`、`window_title?`、`region?`(`{x,y,w,h}`)、`max_width?`、`format?`(`jpeg`/`png`) | 截取主屏、指定区域或应用主窗口，返回 MCP 原生图片块 + 逻辑坐标元数据。 |
 | `mouse_action` | 操作 | `action`(`move`/`click`/`double_click`/`right_click`/`drag`)、`x`、`y`、`end_x?`、`end_y?` | 使用 1x 逻辑屏幕坐标执行移动、单击、双击、右键、拖拽，执行前自动做越界与安全检查。 |
-| `scroll` | 操作 | `x`、`y`、`delta_x`、`delta_y`、`app_name?`、`window_title?` | 先移动光标至逻辑坐标 `(x, y)`，再按像素增量平滑滚动。 |
+| `scroll` | 操作 | `x`、`y`、`delta_x`、`delta_y`、`app_name?`、`window_title?`、`snapshot_id?` | 按逻辑坐标滚动。传入限定标题的快照后，服务可先恢复快照绑定的目标窗口。 |
 | `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?`、`app_name?`、`window_title?` | 支持中英文/Emoji/多行文本输入（可选先尝试将目标应用置于前台）；`auto` 模式下中文与多行自动走剪贴板粘贴，并返回剪贴板是否恢复。 |
 | `press_hotkey` | 操作 | `keys: string[]`、`app_name?`、`window_title?` | 触发组合键（如 `["cmd", "shift", "4"]`），可选先尝试将目标应用置于前台；自动规范化修饰键别名（`command`/`meta`/`super` → `cmd`、`option` → `alt`、`control` → `ctrl`）并拦截非法按键。 |
 

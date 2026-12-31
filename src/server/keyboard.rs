@@ -6,6 +6,58 @@ pub(super) struct PreparedKeyboard {
     target: Option<String>,
     window_title: Option<String>,
     original: Option<AppIdentity>,
+    scroll_snapshot: Option<ScrollSnapshot>,
+}
+
+struct ScrollSnapshot {
+    snapshot_id: String,
+    app: AppIdentity,
+    window_id: u32,
+    bounds: Rect,
+}
+
+impl PreparedKeyboard {
+    pub(super) fn bind_scroll(
+        &mut self,
+        snapshot_id: String,
+        app_name: &str,
+        pid: u32,
+        window: &WindowSnapshotContext,
+        point: Point,
+    ) -> Result<(), ToolError> {
+        let app = AppIdentity {
+            name: app_name.to_owned(),
+            pid,
+            bundle_name: None,
+            bundle_id: window.bundle_id.clone(),
+        };
+        if !self
+            .target
+            .as_deref()
+            .is_some_and(|query| app.matches_query(query))
+        {
+            return Err(UiTreeError::TargetChanged(
+                "The snapshot belongs to a different application.".into(),
+            )
+            .into());
+        }
+        let (Some(window_id), Some(bounds)) = (window.window_id, window.window_bounds) else {
+            return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+        };
+        if !bounds.contains(point) {
+            return Err(UiTreeError::TargetChanged(
+                "The scroll point falls outside the captured window.".into(),
+            )
+            .into());
+        }
+        self.scroll_snapshot = Some(ScrollSnapshot {
+            snapshot_id,
+            app,
+            window_id,
+            bounds,
+        });
+        Ok(())
+    }
 }
 
 impl DeskPilotServer {
@@ -37,6 +89,7 @@ impl DeskPilotServer {
             original,
             target: target.map(str::to_owned),
             window_title: window_title.map(str::to_owned),
+            scroll_snapshot: None,
         })
     }
 
@@ -54,33 +107,76 @@ impl DeskPilotServer {
             let backend = server.backend.as_ref();
             backend.check_keyboard_access()?;
             let mut refocused = false;
-            let expected = match (prepared.target, prepared.original) {
-                (Some(name), _) => {
-                    let front = Self::active_app(backend)?;
-                    if front.matches_query(&name) || backend.is_target_frontmost(&name)? {
-                        front
-                    } else {
-                        if prepared.window_title.is_some() {
-                            return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
-                        }
-                        Self::check_cursor(backend, &server.config)?;
-                        check_active_app_allowed(
-                            Some(&front.name),
-                            front.bundle_id.as_deref(),
-                            &server.config,
-                        )?;
-                        if cancel.is_closed() {
-                            return Err(cancelled());
-                        }
-                        let app = backend.focus_app(&name, false)?;
-                        server.record_mutation_committed(Some((app.pid, &app.name)));
-                        refocused = true;
-                        std::thread::sleep(Duration::from_millis(80));
-                        app
+            let expected = if let Some(snapshot) = &prepared.scroll_snapshot {
+                let title = prepared
+                    .window_title
+                    .as_deref()
+                    .ok_or(crate::platform::PlatformError::WindowNotConfirmed)?;
+                let front = Self::active_app(backend)?;
+                Self::check_cursor(backend, &server.config)?;
+                check_active_app_allowed(
+                    Some(&front.name),
+                    front.bundle_id.as_deref(),
+                    &server.config,
+                )?;
+                check_target_app_allowed(
+                    Some(&snapshot.app.name),
+                    snapshot.app.bundle_id.as_deref(),
+                    &server.config,
+                )?;
+                server.check_scroll_snapshot(&snapshot.snapshot_id)?;
+                if front.pid != snapshot.app.pid {
+                    if cancel.is_closed() {
+                        return Err(cancelled());
                     }
+                    backend.restore_window(
+                        snapshot.app.pid,
+                        snapshot.app.bundle_id.as_deref(),
+                        snapshot.window_id,
+                        title,
+                    )?;
+                    server.record_mutation_committed(None);
+                    refocused = true;
                 }
-                (None, Some(app)) => app,
-                _ => return Err(ToolError::UnknownState("missing keyboard target".into())),
+                let front = Self::active_app(backend)?;
+                if front.pid != snapshot.app.pid
+                    || (snapshot.app.bundle_id.is_some()
+                        && snapshot.app.bundle_id != front.bundle_id)
+                {
+                    return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+                }
+                front
+            } else {
+                match (prepared.target, prepared.original) {
+                    (Some(name), _) => {
+                        let front = Self::active_app(backend)?;
+                        if front.matches_query(&name) || backend.is_target_frontmost(&name)? {
+                            front
+                        } else {
+                            if prepared.window_title.is_some() {
+                                return Err(
+                                    crate::platform::PlatformError::WindowNotConfirmed.into()
+                                );
+                            }
+                            Self::check_cursor(backend, &server.config)?;
+                            check_active_app_allowed(
+                                Some(&front.name),
+                                front.bundle_id.as_deref(),
+                                &server.config,
+                            )?;
+                            if cancel.is_closed() {
+                                return Err(cancelled());
+                            }
+                            let app = backend.focus_app(&name, false)?;
+                            server.record_mutation_committed(Some((app.pid, &app.name)));
+                            refocused = true;
+                            std::thread::sleep(Duration::from_millis(80));
+                            app
+                        }
+                    }
+                    (None, Some(app)) => app,
+                    _ => return Err(ToolError::UnknownState("missing keyboard target".into())),
+                }
             };
             let window = prepared
                 .window_title
@@ -96,6 +192,8 @@ impl DeskPilotServer {
                 window,
                 config: &server.config,
                 cancel,
+                scroll_snapshot: prepared.scroll_snapshot.as_ref(),
+                server: &server,
             };
             input.check()?;
             server.record_mutation_committed(None);
@@ -106,6 +204,14 @@ impl DeskPilotServer {
         .await?;
         drop(receiver);
         result
+    }
+
+    fn check_scroll_snapshot(&self, snapshot_id: &str) -> Result<(), ToolError> {
+        self.ui_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .ensure_snapshot_current_at(snapshot_id, (self.clock)(), REF_CACHE_TTL)?;
+        Ok(())
     }
 }
 
@@ -119,6 +225,8 @@ pub(super) struct KeyboardInput<'a> {
     window: Option<(String, u32)>,
     config: &'a ServerConfig,
     cancel: oneshot::Sender<()>,
+    scroll_snapshot: Option<&'a ScrollSnapshot>,
+    server: &'a DeskPilotServer,
 }
 
 impl KeyboardInput<'_> {
@@ -172,6 +280,16 @@ impl KeyboardInput<'_> {
         let window = self
             .check()?
             .ok_or(crate::platform::PlatformError::WindowNotConfirmed)?;
+        if let Some(snapshot) = self.scroll_snapshot {
+            self.server.check_scroll_snapshot(&snapshot.snapshot_id)?;
+            if window.window_id != snapshot.window_id
+                || !rects_within_tolerance(window.bounds, snapshot.bounds, WINDOW_BOUNDS_TOLERANCE)
+            {
+                return Err(UiTreeError::TargetChanged(
+                    "The scroll window moved, resized, or was replaced. Capture a fresh tree and scroll point.".into(),
+                ).into());
+            }
+        }
         let top = self
             .backend
             .list_windows()?

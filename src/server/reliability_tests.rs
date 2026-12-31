@@ -198,6 +198,7 @@ async fn scoped_scroll_does_not_move_the_pointer_to_an_occluded_target() {
     let before = mock.get_cursor_position().unwrap();
     let result = server
         .scroll(Parameters(ScrollParams {
+            snapshot_id: None,
             app_name: Some("DemoApp".into()),
             window_title: Some("Main Window".into()),
             x: 250.,
@@ -210,6 +211,65 @@ async fn scoped_scroll_does_not_move_the_pointer_to_an_occluded_target() {
     error(&result, "window_not_confirmed");
     assert_eq!(mock.get_cursor_position().unwrap(), before);
     assert!(mock.recorded_actions().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_bound_scroll_recovers_focus_but_rejects_changed_geometry() {
+    for moved in [false, true] {
+        let (server, mock) = fixture();
+        let tree = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: Some("DemoApp".into()),
+                window_title: Some("Main Window".into()),
+                max_depth: None,
+                max_nodes: None,
+                roles: Vec::new(),
+            }))
+            .await
+            .unwrap();
+        let snapshot_id = tree.structured_content.unwrap()["snapshot_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "Host".into(),
+            pid: 9999,
+            bundle_name: None,
+            bundle_id: None,
+        });
+        {
+            let mut windows = mock.windows.lock().unwrap();
+            windows[0].is_frontmost = false;
+            if moved {
+                windows[0].bounds.x += 80.;
+            }
+        }
+        let before = mock.get_cursor_position().unwrap();
+        let scrolled = server
+            .scroll(Parameters(ScrollParams {
+                app_name: Some("DemoApp".into()),
+                window_title: Some("Main Window".into()),
+                snapshot_id: Some(snapshot_id),
+                x: 250.,
+                y: 320.,
+                delta_x: 0,
+                delta_y: -100,
+            }))
+            .await
+            .unwrap();
+        if moved {
+            error(&scrolled, "target_changed");
+            assert_eq!(mock.get_cursor_position().unwrap(), before);
+            assert!(mock.recorded_actions().is_empty());
+        } else {
+            assert_eq!(scrolled.is_error, Some(false));
+            assert_eq!(scrolled.structured_content.unwrap()["refocused"], true);
+            assert!(matches!(
+                mock.recorded_actions().as_slice(),
+                [RecordedAction::Scroll { .. }]
+            ));
+        }
+    }
 }
 
 #[tokio::test]
@@ -236,6 +296,7 @@ async fn missing_display_blocks_live_scroll() {
     mock.displays.lock().unwrap().clear();
     let result = server
         .scroll(Parameters(ScrollParams {
+            snapshot_id: None,
             app_name: None,
             window_title: None,
             x: 250.,
