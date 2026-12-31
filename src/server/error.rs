@@ -121,7 +121,7 @@ impl ToolError {
             ),
             Self::Platform(PlatformError::WindowNotConfirmed) => (
                 "window_not_confirmed",
-                "Bring the intended window forward and retry with its exact title.",
+                "Bring the intended window forward, verify its exact title, and check for partial input before retrying.",
             ),
             Self::Platform(PlatformError::Unsupported(_)) => (
                 "unsupported_platform",

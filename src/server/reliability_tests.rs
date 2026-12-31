@@ -125,6 +125,94 @@ async fn focus_change_during_direct_input_stops_remaining_characters() {
 }
 
 #[tokio::test]
+async fn scoped_typing_stops_when_the_focused_window_changes_in_the_same_app() {
+    let (server, mock) = fixture();
+    let m = mock.clone();
+    mock.hooks
+        .lock()
+        .unwrap()
+        .on_character
+        .push_back(Box::new(move || {
+            // Simulate another window with the original title taking focus without a PID change.
+            m.windows.lock().unwrap()[0].window_id += 1;
+        }));
+    let result = server
+        .type_text(Parameters(TypeTextParams {
+            app_name: Some("DemoApp".into()),
+            window_title: Some("Main Window".into()),
+            text: "hello".into(),
+            mode: TypeTextMode::Direct,
+            press_enter: true,
+        }))
+        .await
+        .unwrap();
+    error(&result, "window_not_confirmed");
+    assert_eq!(
+        mock.recorded_actions(),
+        vec![RecordedAction::TypeTextDirect("h".into())]
+    );
+}
+
+#[tokio::test]
+async fn scoped_paste_restores_clipboard_when_another_window_takes_focus() {
+    let (server, mock) = fixture();
+    let m = mock.clone();
+    mock.hooks
+        .lock()
+        .unwrap()
+        .on_clipboard_set
+        .push_back(Box::new(move || {
+            m.windows.lock().unwrap()[0].title = "Second Window".into();
+        }));
+    let result = server
+        .type_text(Parameters(TypeTextParams {
+            app_name: Some("DemoApp".into()),
+            window_title: Some("Main Window".into()),
+            text: "测试".into(),
+            mode: TypeTextMode::Clipboard,
+            press_enter: true,
+        }))
+        .await
+        .unwrap();
+    error(&result, "window_not_confirmed");
+    assert_eq!(
+        mock.recorded_actions(),
+        vec![
+            RecordedAction::ClipboardSet("测试".into()),
+            RecordedAction::ClipboardSet("original-clipboard".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn scoped_scroll_does_not_move_the_pointer_to_an_occluded_target() {
+    let (server, mock) = fixture();
+    {
+        let mut windows = mock.windows.lock().unwrap();
+        let mut overlay = windows[0].clone();
+        overlay.pid += 1;
+        overlay.window_id += 1;
+        overlay.is_frontmost = false;
+        windows.insert(0, overlay);
+    }
+    let before = mock.get_cursor_position().unwrap();
+    let result = server
+        .scroll(Parameters(ScrollParams {
+            app_name: Some("DemoApp".into()),
+            window_title: Some("Main Window".into()),
+            x: 250.,
+            y: 320.,
+            delta_x: 0,
+            delta_y: 10,
+        }))
+        .await
+        .unwrap();
+    error(&result, "window_not_confirmed");
+    assert_eq!(mock.get_cursor_position().unwrap(), before);
+    assert!(mock.recorded_actions().is_empty());
+}
+
+#[tokio::test]
 async fn app_exit_after_text_suppresses_enter() {
     let (server, mock) = fixture();
     let m = mock.clone();
@@ -148,6 +236,8 @@ async fn missing_display_blocks_live_scroll() {
     mock.displays.lock().unwrap().clear();
     let result = server
         .scroll(Parameters(ScrollParams {
+            app_name: None,
+            window_title: None,
             x: 250.,
             y: 320.,
             delta_x: 0,
@@ -174,6 +264,7 @@ fn fixture() -> (DeskPilotServer, Arc<MockBackend>) {
 async fn input(server: &DeskPilotServer, text: &str, press_enter: bool) -> CallToolResult {
     server
         .type_text(Parameters(TypeTextParams {
+            window_title: None,
             text: text.to_owned(),
             mode: TypeTextMode::Auto,
             press_enter,

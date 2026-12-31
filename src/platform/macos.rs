@@ -744,6 +744,25 @@ fn ax_confirm_window_title(app: AXUIElementRef, title: &str) -> Result<CfOwned, 
         .ok_or(PlatformError::WindowNotConfirmed)
 }
 
+fn ax_unique_window(app: AXUIElementRef, title: &str) -> Result<CfOwned, PlatformError> {
+    let windows = unsafe { ax_copy_attr(app, "AXWindows") }
+        .filter(|array| unsafe { CFGetTypeID(array.as_ptr()) == CFArrayGetTypeID() })
+        .ok_or(PlatformError::WindowNotConfirmed)?;
+    let mut matched = None;
+    for index in 0..unsafe { CFArrayGetCount(windows.as_ptr()) } {
+        let window = unsafe { CFArrayGetValueAtIndex(windows.as_ptr(), index) };
+        if !window.is_null()
+            && unsafe { ax_get_string(window, "AXTitle") }.as_deref() == Some(title)
+        {
+            if matched.is_some() {
+                return Err(PlatformError::WindowNotConfirmed);
+            }
+            matched = CfOwned::new(unsafe { CFRetain(window) });
+        }
+    }
+    matched.ok_or(PlatformError::WindowNotConfirmed)
+}
+
 /// Raises and unminimizes an application's main window via Accessibility.
 fn ax_raise_app_windows(pid: u32) {
     if !unsafe { AXIsProcessTrusted() } {
@@ -1528,6 +1547,76 @@ impl PlatformBackend for MacOsBackend {
         self.activate_and_verify_pid(pid)
     }
 
+    fn focus_window(&self, app_name: &str, title: &str) -> Result<AppIdentity, PlatformError> {
+        self.require_accessibility()?;
+        let target = self
+            .find_running_app(app_name)?
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(target.pid as i32) })
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 0.15) };
+        let window = ax_unique_window(ax_app.as_ptr(), title)?;
+        if !self
+            .get_frontmost_app()?
+            .is_some_and(|front| front.pid == target.pid)
+        {
+            self.activate_and_verify_pid(target.pid)?;
+        }
+        unsafe {
+            if ax_get_bool(window.as_ptr(), "AXMinimized") == Some(true) {
+                ax_set_attr(window.as_ptr(), "AXMinimized", kCFBooleanFalse);
+            }
+            ax_set_attr(window.as_ptr(), "AXMain", kCFBooleanTrue);
+            ax_perform_action(window.as_ptr(), "AXRaise");
+        }
+        let deadline = Instant::now() + Duration::from_millis(700);
+        loop {
+            if let Some(focused) = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+                && unsafe { CFEqual(focused.as_ptr(), window.as_ptr()) } != 0
+                && self.focused_window(target.pid, title).is_ok()
+                && let Some(front) = self.get_frontmost_app()?
+                && front.pid == target.pid
+            {
+                return Ok(front);
+            }
+            if Instant::now() >= deadline {
+                return Err(PlatformError::WindowNotConfirmed);
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    fn focused_window(&self, pid: u32, title: &str) -> Result<WindowInfo, PlatformError> {
+        self.require_accessibility()?;
+        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) })
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 0.15) };
+        let focused = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+            .filter(|window| {
+                unsafe { ax_get_string(window.as_ptr(), "AXTitle") }.as_deref() == Some(title)
+            })
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        let expected = ax_unique_window(ax_app.as_ptr(), title)?;
+        if unsafe { CFEqual(expected.as_ptr(), focused.as_ptr()) } == 0 {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
+        let bounds = unsafe { ax_get_bounds(focused.as_ptr()) };
+        let mut matches = self.list_windows()?.into_iter().filter(|window| {
+            window.pid == pid
+                && window.window_id != 0
+                && !window.is_minimized
+                && !window.is_stage_manager_thumbnail
+                && (window.title.is_empty() || window.title == title)
+                && !bounds.is_empty()
+                && rects_within_tolerance(window.bounds, bounds, WINDOW_BOUNDS_TOLERANCE)
+        });
+        let window = matches.next().ok_or(PlatformError::WindowNotConfirmed)?;
+        if matches.next().is_some() || !window.is_frontmost {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
+        Ok(window)
+    }
+
     fn focus_app(
         &self,
         app_name: &str,
@@ -1996,11 +2085,17 @@ impl PlatformBackend for MacOsBackend {
         )
     }
 
-    fn scroll(&self, x: f64, y: f64, delta_x: i32, delta_y: i32) -> Result<(), PlatformError> {
+    fn scroll(
+        &self,
+        point: Point,
+        delta_x: i32,
+        delta_y: i32,
+        mut before_event: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<(), PlatformError> {
         self.require_accessibility()?;
         self.post_mouse_event(
             K_CG_EVENT_MOUSE_MOVED,
-            Point::new(x, y),
+            point,
             K_CG_MOUSE_BUTTON_LEFT,
             None,
             false,
@@ -2028,6 +2123,9 @@ impl PlatformBackend for MacOsBackend {
             .ok_or_else(|| {
                 PlatformError::OsError("CGEventCreateScrollWheelEvent2 failed".to_string())
             })?;
+            if before_event.as_mut().is_some_and(|check| !check()) {
+                break;
+            }
             unsafe { CGEventPost(K_CG_HID_EVENT_TAP, ev.as_ptr()) };
             if idx + 1 < steps.len() {
                 thread::sleep(Duration::from_millis(6));

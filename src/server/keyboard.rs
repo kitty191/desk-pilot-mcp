@@ -4,6 +4,7 @@ use tokio::sync::{OwnedMutexGuard, oneshot};
 pub(super) struct PreparedKeyboard {
     guard: OwnedMutexGuard<()>,
     target: Option<String>,
+    window_title: Option<String>,
     original: Option<AppIdentity>,
 }
 
@@ -11,6 +12,7 @@ impl DeskPilotServer {
     pub(super) async fn prepare_keyboard(
         &self,
         target: Option<&str>,
+        window_title: Option<&str>,
     ) -> Result<PreparedKeyboard, ToolError> {
         let target = target.map(str::trim);
         if target == Some("") {
@@ -18,6 +20,8 @@ impl DeskPilotServer {
                 "app_name must not be blank when specified".into(),
             ));
         }
+        validate_window_title(target, window_title)
+            .map_err(|message| ToolError::Invalid(message.into()))?;
         check_target_app_allowed(target, None, &self.config)?;
         // An untargeted call belongs to the app active before it queued for the writer lock.
         let original = if !self.config.dry_run && target.is_none() {
@@ -32,6 +36,7 @@ impl DeskPilotServer {
             guard,
             original,
             target: target.map(str::to_owned),
+            window_title: window_title.map(str::to_owned),
         })
     }
 
@@ -55,6 +60,9 @@ impl DeskPilotServer {
                     if front.matches_query(&name) || backend.is_target_frontmost(&name)? {
                         front
                     } else {
+                        if prepared.window_title.is_some() {
+                            return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+                        }
                         Self::check_cursor(backend, &server.config)?;
                         check_active_app_allowed(
                             Some(&front.name),
@@ -74,9 +82,18 @@ impl DeskPilotServer {
                 (None, Some(app)) => app,
                 _ => return Err(ToolError::UnknownState("missing keyboard target".into())),
             };
+            let window = prepared
+                .window_title
+                .map(|title| {
+                    backend
+                        .focused_window(expected.pid, &title)
+                        .map(|window| (title, window.window_id))
+                })
+                .transpose()?;
             let input = KeyboardInput {
                 backend,
                 expected,
+                window,
                 config: &server.config,
                 cancel,
             };
@@ -99,12 +116,13 @@ fn cancelled() -> ToolError {
 pub(super) struct KeyboardInput<'a> {
     pub(super) backend: &'a dyn PlatformBackend,
     expected: AppIdentity,
+    window: Option<(String, u32)>,
     config: &'a ServerConfig,
     cancel: oneshot::Sender<()>,
 }
 
 impl KeyboardInput<'_> {
-    pub(super) fn check(&self) -> Result<(), ToolError> {
+    pub(super) fn check(&self) -> Result<Option<WindowInfo>, ToolError> {
         DeskPilotServer::check_cursor(self.backend, self.config)?;
         let app = DeskPilotServer::active_app(self.backend)?;
         check_active_app_allowed(Some(&app.name), app.bundle_id.as_deref(), self.config)?;
@@ -116,6 +134,53 @@ impl KeyboardInput<'_> {
         }
         if self.cancel.is_closed() {
             return Err(cancelled());
+        }
+        if let Some((title, id)) = &self.window {
+            let window = self.backend.focused_window(self.expected.pid, title)?;
+            if window.window_id != *id
+                || DeskPilotServer::active_app(self.backend)? != self.expected
+            {
+                return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+            }
+            return Ok(Some(window));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn scroll(&self, point: Point, dx: i32, dy: i32) -> Result<(), ToolError> {
+        self.check_scroll_target(point)?;
+        let mut status = Ok(());
+        self.backend.scroll(
+            point,
+            dx,
+            dy,
+            Some(&mut || {
+                status = self.check_scroll_target(point).and_then(|()| {
+                    let cursor = self.backend.get_cursor_position()?;
+                    if (cursor.x - point.x).abs() > 1.0 || (cursor.y - point.y).abs() > 1.0 {
+                        return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+                    }
+                    Ok(())
+                });
+                status.is_ok()
+            }),
+        )?;
+        status
+    }
+
+    fn check_scroll_target(&self, point: Point) -> Result<(), ToolError> {
+        let window = self
+            .check()?
+            .ok_or(crate::platform::PlatformError::WindowNotConfirmed)?;
+        let top = self
+            .backend
+            .list_windows()?
+            .into_iter()
+            .find(|candidate| !candidate.is_minimized && candidate.bounds.contains(point));
+        if !window.bounds.contains(point)
+            || !top.is_some_and(|top| top.window_id == window.window_id && top.pid == window.pid)
+        {
+            return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
         }
         Ok(())
     }
@@ -134,7 +199,7 @@ impl KeyboardInput<'_> {
                 // original error code for the caller, including cancellation.
                 let mut status = Ok(());
                 let mut chars = text.chars().take_while(|_| {
-                    status = self.check();
+                    status = self.check().map(|_| ());
                     status.is_ok()
                 });
                 self.backend.type_text_direct(&mut chars)?;
