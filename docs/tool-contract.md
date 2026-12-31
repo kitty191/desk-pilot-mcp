@@ -30,10 +30,12 @@ JSON 文本块和 `structuredContent`。截图结果把 `image` 块放在前面�
 - `list_windows` accepts an optional `window_title` and returns only entries whose reported title matches exactly, including case.
 - Pass `app_name` and `window_title` together to `get_ui_tree` or `take_screenshot`. On macOS, the app's focused window, or its main window when there is no focused window, must have that exact Accessibility title. A scoped screenshot also requires a unique visible WindowServer match by title, bounds and app process.
 - If the server cannot verify the window, `window_not_confirmed` carries no tree or image. Bring the intended window forward and retry with its exact title. Include the title on each read you want to restrict.
+- Pass `roles` to `get_ui_tree` to return only the normalized roles you need. In Finder icon view, `roles: ["FileItem"]` returns file and folder icons. Each reference is verified against its file URL and the live pointer hit before a click.
 
 - `list_windows` 接受可选的 `window_title`，仅返回系统报告标题完全一致的窗口，区分大小写。
 - 调用 `get_ui_tree` 或 `take_screenshot` 时同时传入 `app_name` 和 `window_title`。在 macOS 上，应用的焦点窗口必须具有完全匹配的辅助功能标题。没有焦点窗口时检查主窗口。限定窗口截图还要求 WindowServer 中存在唯一的可见窗口，其标题、边界和进程均匹配。
 - 无法确认窗口时，`window_not_confirmed` 仅返回错误。将目标窗口切到前台后，用准确的标题重试。每次要限定范围的读取都需传入标题。
+- 给 `get_ui_tree` 传入 `roles` 可限定返回的控件角色。Finder 图标视图下，`roles: ["FileItem"]` 返回文件和文件夹图标。点击前会核对文件 URL 以及鼠标实际命中的控件。
 
 ## Focus and send input to a specific window / 聚焦并操作指定窗口
 

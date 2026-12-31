@@ -527,6 +527,14 @@ fn stdio_window_title_scopes_read_results() {
         proc.call(9, "take_screenshot", expected, false)[0]["type"],
         "image"
     );
+    let filtered = proc.call_json(
+        10,
+        "get_ui_tree",
+        json!({"roles": ["TextField"], "max_nodes": 1}),
+    );
+    assert_eq!(filtered["total_elements"], 1);
+    assert_eq!(filtered["elements"][0]["role"], "TextField");
+    assert_eq!(filtered["truncated"], false);
 
     proc.shutdown_and_verify_clean_stdout();
 }

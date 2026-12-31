@@ -116,6 +116,7 @@ async fn read_tree(
 ) -> Value {
     let res = server
         .get_ui_tree(Parameters(GetUiTreeParams {
+            roles: Vec::new(),
             window_title: None,
             app_name: app_name.map(str::to_string),
             max_depth,
@@ -1202,6 +1203,7 @@ async fn t09_concurrency_interleaved_reads_read_vs_click_and_two_writes() {
         let handle_a = tokio::spawn(async move {
             server_a
                 .get_ui_tree(Parameters(GetUiTreeParams {
+                    roles: Vec::new(),
                     window_title: None,
                     app_name: None,
                     max_depth: None,
@@ -1319,6 +1321,7 @@ async fn t09_concurrency_interleaved_reads_read_vs_click_and_two_writes() {
         let handle_read = tokio::spawn(async move {
             server_read
                 .get_ui_tree(Parameters(GetUiTreeParams {
+                    roles: Vec::new(),
                     window_title: None,
                     app_name: None,
                     max_depth: None,
@@ -1519,6 +1522,7 @@ async fn t10_restart_empty_tree_truncated_tree_and_ref_counter_boundary() {
     // Default DemoApp has 2 interactive elements -> u64::MAX - 1 + 2 overflows!
     let overflow_res = server_overflow
         .get_ui_tree(Parameters(GetUiTreeParams {
+            roles: Vec::new(),
             window_title: None,
             app_name: None,
             max_depth: None,
@@ -1834,6 +1838,7 @@ async fn review_empty_tree_at_max_ref() {
     )];
     let overflow = server
         .get_ui_tree(Parameters(GetUiTreeParams {
+            roles: Vec::new(),
             window_title: None,
             app_name: None,
             max_depth: None,
