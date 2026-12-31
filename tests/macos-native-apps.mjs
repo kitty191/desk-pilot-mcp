@@ -123,6 +123,19 @@ export async function runNativeApps({
     return snapshot
   }
 
+  async function focusFromAnotherClient(target) {
+    const state = await observe(target)
+    assert.ok(state.present, 'Expected the temporary window to exist')
+    const peer = await startServer()
+    try {
+      const { data } = await peer.call('focus_app', { app_name: target.bundle, window_title: state.title })
+      assert.equal(data.app.pid, state.pid)
+      assert.equal((await guard(target)).value, state.value)
+    } finally {
+      assert.equal(await peer.stop(), true)
+    }
+  }
+
   async function selectFileByPoint(target, name) {
     const active = await guard(target)
     const file = await observe(target, name)
@@ -416,15 +429,7 @@ export async function runNativeApps({
       const editor = await observe(text)
       if (editor.present) {
         // Use a separate client so the focus change does not replace this client's snapshot.
-        const peer = await startServer()
-        try {
-          const { data } = await peer.call('focus_app', { app_name: text.bundle, window_title: editor.title })
-          assert.equal(data.app.pid, editor.pid)
-          const state = await guard(text)
-          assert.equal(state.value, editor.value)
-        } finally {
-          assert.equal(await peer.stop(), true)
-        }
+        await focusFromAnotherClient(text)
       }
       const result = await read('click_ref', ref)
       assert.equal(result.clicked, true)
@@ -478,11 +483,19 @@ export async function runNativeApps({
       const { bounds } = await activeWindow(page)
       const before = await observe(page, scrollLabel)
       assert.equal(before.value, '0')
-      const state = await guard(page)
+      const snapshot = await tree(page)
+      const editor = await observe(text)
+      if (editor.present) await focusFromAnotherClient(text)
       const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height * 0.65 }
-      await read('scroll', { ...point, delta_x: 0, delta_y: -300, app_name: page.bundle, window_title: state.title })
+      const result = await read('scroll', {
+        ...point, delta_x: 0, delta_y: -300, app_name: page.bundle,
+        window_title: snapshot.window_title, snapshot_id: snapshot.snapshot_id,
+      })
+      assert.equal(result.refocused, editor.present === true)
       await until(() => observe(page, scrollLabel), state => Number(state.value) > 32,
         'The local page did not scroll after the MCP call')
+      if (editor.present) assert.equal((await observe(text)).value, editor.value)
+      return { scrollRecoveredFromOtherApp: editor.present === true }
     })
     await task('Safari: scroll back to the beginning of the local page', !safariReady && 'Local Safari form unavailable', async () => {
       const { bounds } = await activeWindow(page)

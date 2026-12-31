@@ -352,3 +352,34 @@ for all six Finder selections.
 限定窗口的聚焦改为连续两次确认窗口几何，读树改为在遍历后复核边界。基准 stdio、
 DeepSeek Harness 和 Codex 各通过 35 项应用用例和 6 项清理检查。每轮均通过引用
 选中了六个 Finder 测试文件。
+
+On revision `93f6308`, Antigravity Desktop moved a button in the offline Safari form,
+received `target_changed` for the old reference, received `element_disabled` for the
+disabled button, and received `snapshot_mismatch` after reading a newer snapshot.
+The form readback stayed at `submitted=0, moved=1`. The title-scoped PNG capture was
+320 × 201 pixels.
+
+在 `93f6308` 上，Antigravity Desktop 移动了 Safari 离线表单中的按钮。使用旧引用、
+点击禁用按钮、以及在读到新快照之后使用上一快照，分别收到 `target_changed`、
+`element_disabled` 和 `snapshot_mismatch`。表单读回为 `submitted=0, moved=1`。
+按标题限定窗口的 PNG 截图为 320 × 201 像素。
+
+The reference suite added an explicit focus change between reading the Safari tree and
+clicking Submit. A second MCP process activated the temporary TextEdit window. The first
+process restored the captured Safari window and submitted the form once. The TextEdit
+document retained its exact text. All 35 application cases and six cleanup checks passed.
+
+基准套件在读 Safari 界面树与点击提交按钮之间加入焦点切换。第二个 MCP 进程激活临时
+TextEdit 窗口，原进程恢复快照绑定的 Safari 窗口并提交表单一次，TextEdit 文本逐字保持
+原样。35 项应用用例和 6 项清理检查全部通过。
+
+The Antigravity authorization prompt took focus before a title-scoped Safari scroll.
+Both attempts returned `window_not_confirmed`. The reference suite then verified
+that passing the current scoped snapshot restores Safari after TextEdit takes focus,
+scrolls the local page past 32 logical points, and leaves the TextEdit text intact.
+All 41 checks passed with the snapshot-bound scroll enabled.
+
+Antigravity 的授权弹窗在滚动前取得焦点，两次仅按标题限定的滚动均返回
+`window_not_confirmed`。基准套件随后验证，传入当前限定窗口的快照后，服务能在
+TextEdit 取得焦点时恢复原 Safari 窗口，滚动离线页面超过 32 逻辑点，TextEdit 文本逐字
+保持原样。启用快照绑定滚动后，41 项检查全部通过。

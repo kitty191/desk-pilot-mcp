@@ -47,6 +47,10 @@ the same pair to `type_text`, `press_hotkey` or `scroll`. These input calls requ
 that window to be focused. Scrolling also checks that the point is inside the
 target window and is unobscured.
 
+To recover from a host taking focus before scrolling, pass `snapshot_id` from the
+latest `get_ui_tree` scoped to the target title. The server verifies the captured
+window ID and bounds before dispatch and rejects changed geometry or a stale snapshot.
+
 The server checks the window before each direct character, paste, hotkey, optional
 Enter and scroll event. `window_not_confirmed` stops further events. Check for
 partial input before retrying. A successful hotkey confirms dispatch to the
@@ -56,6 +60,9 @@ verified starting window. Read the resulting UI to confirm what the app did.
 可切到已运行应用中标题唯一的窗口。随后把同样的两个参数传给 `type_text`、
 `press_hotkey` 或 `scroll`。输入要求该窗口已获得焦点，滚动还要求坐标位于
 目标窗口内且无遮挡。
+
+若宿主在滚动前夺取焦点，可传入针对目标标题的最新 `get_ui_tree` 返回的
+`snapshot_id`。服务在派发前核对窗口 ID 和边界，窗口几何变化或快照过期时拒绝滚动。
 
 发送每个直接输入字符、粘贴、快捷键、可选回车和滚动事件前，服务都会复核窗口。
 收到 `window_not_confirmed` 后会停止后续事件。重试前请检查已经生效的输入。
