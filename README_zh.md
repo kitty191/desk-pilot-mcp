@@ -148,11 +148,11 @@ serve 选项：
 | 工具名 | 类型 | 核心参数 | 功能说明 |
 | :--- | :--- | :--- | :--- |
 | `get_system_info` | 只读 | *(无)* | 返回操作系统、所有显示器列表（ID、逻辑宽高、Retina 缩放比、是否主屏）、当前鼠标坐标、前台应用及权限状态。 |
-| `list_windows` | 只读 | *(无)* | 列出当前可见窗口（`window_id`、`app_name`、`pid`、`title`、`bounds`、`is_minimized`、`is_frontmost`）。 |
+| `list_windows` | 只读 | `window_title?` | 列出当前可见窗口（`window_id`、`app_name`、`pid`、`title`、`bounds`、`is_minimized`、`is_frontmost`）。 |
 | `focus_app` | 操作 | `app_name`、`launch_if_closed?` | 切换前台焦点到指定应用，可选在未运行时启动它。 |
-| `get_ui_tree` | 只读 | `app_name?`、`max_depth?`(8)、`max_nodes?`(150) | 通过无障碍接口遍历当前/指定应用可交互控件，过滤纯容器与不可见元素，返回不透明 `snapshot_id` 与会话单调递增的 `@eN` 引用（不再固定从 `@e1` 开始）。 |
+| `get_ui_tree` | 只读 | `app_name?`、`window_title?`、`max_depth?`(8)、`max_nodes?`(150) | 通过无障碍接口遍历当前/指定应用可交互控件，过滤纯容器与不可见元素，返回不透明 `snapshot_id` 与会话单调递增的 `@eN` 引用（不再固定从 `@e1` 开始）。 |
 | `click_ref` | 操作 | `ref_id`、`snapshot_id?`、`button?`(`left`/`right`)、`clicks?`(`1`/`2`) | 按最新 `get_ui_tree` 快照的 `@eN`（及可选 `snapshot_id`）点击目标；真实点击前实时复核应用、窗口、身份、启用状态、可见性与边界，兼容省略 `snapshot_id` 的旧客户端。引用生命周期与错误码（`snapshot_mismatch`、`target_changed`、`element_disabled`）详见[工具契约](./docs/tool-contract.md)。 |
-| `take_screenshot` | 只读 | `app_name?`、`region?`(`{x,y,w,h}`)、`max_width?`、`format?`(`jpeg`/`png`) | 截取主屏、指定区域或应用主窗口，返回 MCP 原生图片块 + 逻辑坐标元数据。 |
+| `take_screenshot` | 只读 | `app_name?`、`window_title?`、`region?`(`{x,y,w,h}`)、`max_width?`、`format?`(`jpeg`/`png`) | 截取主屏、指定区域或应用主窗口，返回 MCP 原生图片块 + 逻辑坐标元数据。 |
 | `mouse_action` | 操作 | `action`(`move`/`click`/`double_click`/`right_click`/`drag`)、`x`、`y`、`end_x?`、`end_y?` | 使用 1x 逻辑屏幕坐标执行移动、单击、双击、右键、拖拽，执行前自动做越界与安全检查。 |
 | `scroll` | 操作 | `x`、`y`、`delta_x`、`delta_y` | 先移动光标至逻辑坐标 `(x, y)`，再按像素增量平滑滚动。 |
 | `type_text` | 操作 | `text`、`mode?`(`auto`/`clipboard`/`direct`)、`press_enter?`、`app_name?` | 支持中英文/Emoji/多行文本输入（可选先尝试将目标应用置于前台）；`auto` 模式下中文与多行自动走剪贴板粘贴，并返回剪贴板是否恢复。 |

@@ -78,6 +78,7 @@ impl PlatformBackend for FallbackBackend {
     fn read_raw_ui_tree(
         &self,
         _app_name: Option<&str>,
+        _window_title: Option<&str>,
         _max_depth: usize,
         _max_nodes: usize,
     ) -> Result<RawUiTreeCapture, PlatformError> {

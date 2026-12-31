@@ -119,6 +119,10 @@ impl ToolError {
                 "target_not_found",
                 "Use list_windows to check the app name and window visibility.",
             ),
+            Self::Platform(PlatformError::WindowNotConfirmed) => (
+                "window_not_confirmed",
+                "Bring the intended window forward and retry with its exact title.",
+            ),
             Self::Platform(PlatformError::Unsupported(_)) => (
                 "unsupported_platform",
                 "Check get_system_info for native backend availability. Use demo for testing.",
