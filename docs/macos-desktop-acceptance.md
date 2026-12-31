@@ -244,3 +244,41 @@ unchanged. The 35-case TextEdit, Finder and Safari suite remains pending in Anti
 在两次调用之间结束临时 MCP 进程后，Antigravity 启动了新进程并用新快照读回编辑器。
 旧进程的快照返回 `snapshot_mismatch`，测试窗口确认文本和点击次数都保持原样。
 Antigravity 上的 TextEdit、Finder 和 Safari 共 35 项套件仍待实测。
+
+### System app follow-up / 系统应用复测
+
+Antigravity Desktop 2.43.1 and Gemini Carbon High connected directly to the native stdio
+server at `d1b13f1` and discovered all 10 tools. The independent observer confirmed all
+16 TextEdit inputs matched the saved file, including the single-line ASCII case on a retry
+after an extra newline. All seven clipboard-mode cases restored an initially empty clipboard.
+The second document retained its original content. The window PNG was 320 × 206.
+
+Antigravity Desktop 2.43.1 与 Gemini Carbon High 直连 `d1b13f1` 的原生 stdio 服务，
+发现全部 10 个工具。独立观察器确认 TextEdit 的 16 组输入均与落盘内容逐字匹配，
+其中单行 ASCII 用例首次多出换行，单独复测通过。七组剪贴板模式均恢复到初始的空白状态。
+第二份文档保留了原内容，窗口 PNG 分辨率为 320 × 206。
+
+The shortcut selected the second TextEdit document on the outbound leg. On the return leg,
+the tool reported success while the second document remained selected. Reopening the primary
+temporary document restored the intended window and text. The shortcut round trip did not pass.
+
+窗口切换快捷键成功选中了第二份 TextEdit 文档。返回时工具报告成功，但选中的仍是第二份文档。
+重新打开主测试文档后读回了预期窗口和内容。快捷键往返用例未通过。
+
+The approval review blocked the Finder requests because the unfiltered window list and
+app-only tree could expose unrelated windows to the model. Neither request ran. The Safari
+form was never opened in this round. The 16 combined Finder and Safari cases are pending
+in Antigravity.
+
+自动审批拦截了两次 Finder 请求，因为全量窗口列表和仅指定应用的读树可能把无关窗口内容
+发送给模型。两次请求均未执行，本轮也未打开 Safari 测试表单。Antigravity 中 Finder 和
+Safari 的共计 16 项仍待验收。
+
+The reference stdio suite subsequently passed all 35 application cases and six cleanup
+checks with exact window titles on tree and screenshot requests. Finder's discovery case
+also used the new title filter. The stdio failure-path regression confirmed that a mismatch
+returns one error text block and publishes neither a tree snapshot nor an image.
+
+基准 stdio 随后在读树和截图中传入精确窗口标题，35 项应用用例和 6 项清理检查全部通过。
+Finder 的发现用例也使用了标题过滤。stdio 错误路径回归确认，标题不匹配时只返回一个错误
+文本块，不发布快照或图片。
