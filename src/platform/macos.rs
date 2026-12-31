@@ -2169,30 +2169,43 @@ impl PlatformBackend for MacOsBackend {
     }
 
     fn clipboard_get_text(&self) -> Result<Option<String>, PlatformError> {
-        // An image-only pasteboard and an empty pasteboard both lack a text type.
-        // Only the latter can safely be restored by clearing it.
         let _pool = AutoreleasePool::push();
         let board =
             unsafe { msg_send_0_id(objc_class(c"NSPasteboard"), objc_sel(c"generalPasteboard")) };
+        let before = unsafe { msg_send_0_isize(board, objc_sel(c"changeCount")) };
         let items = unsafe { msg_send_0_id(board, objc_sel(c"pasteboardItems")) };
         if items.is_null() {
             return Err(PlatformError::OsError(
                 "Cannot inspect clipboard items".into(),
             ));
         }
-        match unsafe { msg_send_0_isize(items, objc_sel(c"count")) } {
-            0 => return Ok(None),
-            1 => {}
-            _ => {
-                return Err(PlatformError::OsError(
-                    "Multiple clipboard items cannot be restored as text".into(),
-                ));
+        let count = unsafe { msg_send_0_isize(items, objc_sel(c"count")) };
+        let text = if count == 0 {
+            None
+        } else {
+            let first = unsafe { msg_send_0_id(items, objc_sel(c"firstObject")) };
+            let types = unsafe { msg_send_0_id(first, objc_sel(c"types")) };
+            if count != 1 || unsafe { msg_send_0_isize(types, objc_sel(c"count")) } != 1 {
+                return Err(PlatformError::ClipboardUnsupported);
             }
+            let kind = unsafe { ns_string_to_rust(msg_send_0_id(types, objc_sel(c"firstObject"))) };
+            if kind.as_deref() != Some("public.utf8-plain-text") {
+                return Err(PlatformError::ClipboardUnsupported);
+            }
+            Some(
+                arboard::Clipboard::new()
+                    .and_then(|mut cb| cb.get_text())
+                    .map_err(|_| {
+                        PlatformError::OsError("Cannot back up clipboard contents as text".into())
+                    })?,
+            )
+        };
+        if unsafe { msg_send_0_isize(board, objc_sel(c"changeCount")) } != before {
+            return Err(PlatformError::OsError(
+                "Clipboard changed while it was being read".into(),
+            ));
         }
-        arboard::Clipboard::new()
-            .and_then(|mut cb| cb.get_text())
-            .map(Some)
-            .map_err(|_| PlatformError::OsError("Cannot back up clipboard contents as text".into()))
+        Ok(text)
     }
 
     fn clipboard_set_text(&self, text: &str) -> Result<(), PlatformError> {

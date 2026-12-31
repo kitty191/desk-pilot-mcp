@@ -159,6 +159,9 @@ pub enum PlatformError {
     #[error("Could not confirm the requested window title.")]
     WindowNotConfirmed,
 
+    #[error("The clipboard contains items or formats that cannot be restored as plain text.")]
+    ClipboardUnsupported,
+
     #[error("Unsupported on this platform: {0}")]
     Unsupported(String),
 

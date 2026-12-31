@@ -253,10 +253,10 @@ struct TemporaryClipboard<'a> {
 impl TemporaryClipboard<'_> {
     fn restore(&mut self) -> Result<(), ToolError> {
         self.armed = false;
-        let current = self
-            .backend
-            .clipboard_get_text()
-            .map_err(|_| ToolError::ClipboardRestore)?;
+        let current = self.backend.clipboard_get_text().map_err(|err| match err {
+            crate::platform::PlatformError::ClipboardUnsupported => ToolError::ClipboardChanged,
+            _ => ToolError::ClipboardRestore,
+        })?;
         if current == self.backup {
             return Ok(());
         }

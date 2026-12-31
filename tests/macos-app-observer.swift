@@ -65,7 +65,12 @@ func center(_ node: AXUIElement) -> [String: Double]? {
 // Only report contents for a window or web area with the specified temporary file URL.
 func inspect(_ input: [String: String]) -> [String: Any] {
     if input["command"] == "clipboard-status" {
-        return ["empty": NSPasteboard.general.pasteboardItems?.isEmpty == true]
+        let board = NSPasteboard.general
+        let before = board.changeCount
+        guard let items = board.pasteboardItems else { return [:] }
+        let plain = items.count == 1 && items[0].types == [.string]
+        guard before == board.changeCount else { return [:] }
+        return ["empty": items.isEmpty, "unsupported": !items.isEmpty && !plain, "changeCount": before]
     }
     guard let bundle = input["bundle"] else { return ["present": false] }
     let runningApps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)

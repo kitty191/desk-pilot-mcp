@@ -123,6 +123,10 @@ impl ToolError {
                 "window_not_confirmed",
                 "Bring the intended window forward, verify its exact title, and check for partial input before retrying.",
             ),
+            Self::Platform(PlatformError::ClipboardUnsupported) => (
+                "clipboard_unsupported",
+                "Use direct input if the target accepts it, or ask the user to prepare a plain-text clipboard.",
+            ),
             Self::Platform(PlatformError::Unsupported(_)) => (
                 "unsupported_platform",
                 "Check get_system_info for native backend availability. Use demo for testing.",
