@@ -2,12 +2,11 @@ import { createHash } from 'node:crypto'
 import { readdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-const directory = process.argv[2]
-if (!directory) throw new Error('Usage: node scripts/release-manifest.mjs <release-directory>')
+const [directory, tag = process.env.GITHUB_REF_NAME] = process.argv.slice(2)
+if (!directory) throw new Error('Usage: node scripts/release-manifest.mjs <release-directory> [version-tag]')
 const allNames = await readdir(directory)
-const tag = process.env.GITHUB_REF_NAME
 if (!tag?.match(/^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/)) {
-  throw new Error('GITHUB_REF_NAME must be a version tag such as v0.1.0')
+  throw new Error('Use a version tag such as v0.1.0')
 }
 const targets = [
   'aarch64-apple-darwin.tar.gz',

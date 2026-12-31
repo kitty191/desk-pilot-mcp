@@ -4,6 +4,15 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: Cargo package version with a v prefix
+        required: true
+        type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.version_tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -54,7 +63,7 @@ jobs:
 
       - name: Package and test the extracted release
         shell: bash
-        run: node scripts/package-release.mjs "$GITHUB_REF_NAME" "${{ matrix.target }}" "target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}"
+        run: node scripts/package-release.mjs "$RELEASE_TAG" "${{ matrix.target }}" "target/${{ matrix.target }}/release/desk-pilot-mcp${{ matrix.exe }}"
 
       - name: Upload release archive
         uses: actions/upload-artifact@v4
@@ -64,12 +73,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
-    name: Publish GitHub release
+  verify:
+    name: Verify release archives
     needs: build
     runs-on: ubuntu-22.04
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout release scripts
@@ -84,9 +91,37 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA-256 checksums
-        run: node scripts/release-manifest.mjs dist
+        run: |
+          node scripts/release-manifest.mjs dist "$RELEASE_TAG"
+          cd dist
+          sha256sum --check SHA256SUMS
+
+      - name: Upload verified archives and checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-release
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified archives and checksums
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-release
+          path: dist
+
+      - name: Verify the downloaded archives
+        run: cd dist && sha256sum --check SHA256SUMS
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "desk-pilot-mcp $GITHUB_REF_NAME" --generate-notes
+        run: gh release create "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "desk-pilot-mcp $RELEASE_TAG" --generate-notes
