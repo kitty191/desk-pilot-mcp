@@ -310,3 +310,10 @@ TextEdit document intact.
 DeepSeek Harness 和 Codex 各复跑一轮限定窗口的用例，也都通过 34 项，7 项因剪贴板占用
 跳过。基准客户端进一步确认，系统剪贴板含有多种格式时，粘贴请求返回
 `clipboard_unsupported`，剪贴板变更计数和临时 TextEdit 文档保持原样。
+
+After the system clipboard was cleared, reference stdio, DeepSeek Harness and Codex each
+passed all 35 application cases and six cleanup checks on revision `8aa65eb`. Each run
+verified all seven paste cases and confirmed that the clipboard returned to empty.
+
+在系统剪贴板清空后，基准 stdio、DeepSeek Harness 和 Codex 在 `8aa65eb` 上各通过
+35 项应用用例和 6 项清理检查。每轮均完成七项粘贴验证，并确认剪贴板恢复为空。
