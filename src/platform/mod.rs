@@ -97,7 +97,10 @@ pub enum MouseButton {
 pub enum ScreenshotTarget {
     FullScreen,
     Region(Rect),
-    AppWindow { app_name: String },
+    AppWindow {
+        app_name: String,
+        window_title: Option<String>,
+    },
 }
 
 /// Physical screenshot pixels together with logical geometry metadata.
@@ -153,6 +156,9 @@ pub enum PlatformError {
     #[error("Not found: {0}")]
     NotFound(String),
 
+    #[error("Could not confirm the requested window title.")]
+    WindowNotConfirmed,
+
     #[error("Unsupported on this platform: {0}")]
     Unsupported(String),
 
@@ -206,6 +212,7 @@ pub trait PlatformBackend: Send + Sync + 'static {
     fn read_raw_ui_tree(
         &self,
         app_name: Option<&str>,
+        window_title: Option<&str>,
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<RawUiTreeCapture, PlatformError>;
@@ -230,7 +237,7 @@ pub trait PlatformBackend: Send + Sync + 'static {
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<UiTreeSnapshot, PlatformError> {
-        let capture = self.read_raw_ui_tree(app_name, max_depth, max_nodes)?;
+        let capture = self.read_raw_ui_tree(app_name, None, max_depth, max_nodes)?;
         Ok(prune_ui_tree(
             &capture.roots,
             capture.app_name,
@@ -714,6 +721,7 @@ impl PlatformBackend for MockBackend {
     fn read_raw_ui_tree(
         &self,
         app_name: Option<&str>,
+        expected_title: Option<&str>,
         _max_depth: usize,
         _max_nodes: usize,
     ) -> Result<RawUiTreeCapture, PlatformError> {
@@ -755,6 +763,9 @@ impl PlatformBackend for MockBackend {
             .first()
             .and_then(|r| r.title.clone())
             .or_else(|| Some("Main Window".to_string()));
+        if expected_title.is_some() && window_title.as_deref() != expected_title {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
         let window_bounds = nodes
             .first()
             .filter(|r| !r.bounds.is_empty())
@@ -843,14 +854,25 @@ impl PlatformBackend for MockBackend {
                 r.height,
                 primary.scale_factor,
             ),
-            ScreenshotTarget::AppWindow { app_name } => {
+            ScreenshotTarget::AppWindow {
+                app_name,
+                window_title,
+            } => {
                 let windows = self.list_windows()?;
-                let win = windows
+                let mut matches = windows
                     .into_iter()
-                    .find(|w| w.app_name.eq_ignore_ascii_case(&app_name))
-                    .ok_or_else(|| {
+                    .filter(|w| w.app_name.eq_ignore_ascii_case(&app_name))
+                    .filter(|w| window_title.as_ref().is_none_or(|title| w.title == *title));
+                let win = matches.next().ok_or_else(|| {
+                    if window_title.is_some() {
+                        PlatformError::WindowNotConfirmed
+                    } else {
                         PlatformError::NotFound(format!("No visible window for app '{app_name}'"))
-                    })?;
+                    }
+                })?;
+                if window_title.is_some() && matches.next().is_some() {
+                    return Err(PlatformError::WindowNotConfirmed);
+                }
                 (
                     Point::new(win.bounds.x, win.bounds.y),
                     win.bounds.width,

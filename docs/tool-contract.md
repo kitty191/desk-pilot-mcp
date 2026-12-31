@@ -25,6 +25,16 @@ JSON 文本块和 `structuredContent`。截图结果把 `image` 块放在前面�
    如果客户端不能渲染图片，就使用 UI 树或停止操作，不要猜坐标。
 5. 每次写操作后检查返回值或刷新 UI，再发起下一步动作。
 
+## Restrict reads to an expected window / 限定读取窗口
+
+- `list_windows` accepts an optional `window_title` and returns only entries whose reported title matches exactly, including case.
+- Pass `app_name` and `window_title` together to `get_ui_tree` or `take_screenshot`. On macOS, the app's focused window, or its main window when there is no focused window, must have that exact Accessibility title. A scoped screenshot also requires a unique visible WindowServer match by title, bounds and app process.
+- If the server cannot verify the window, `window_not_confirmed` carries no tree or image. Bring the intended window forward and retry with its exact title. Include the title on each read you want to restrict.
+
+- `list_windows` 接受可选的 `window_title`，仅返回系统报告标题完全一致的窗口，区分大小写。
+- 调用 `get_ui_tree` 或 `take_screenshot` 时同时传入 `app_name` 和 `window_title`。在 macOS 上，应用的焦点窗口必须具有完全匹配的辅助功能标题。没有焦点窗口时检查主窗口。限定窗口截图还要求 WindowServer 中存在唯一的可见窗口，其标题、边界和进程均匹配。
+- 无法确认窗口时，`window_not_confirmed` 仅返回错误。将目标窗口切到前台后，用准确的标题重试。每次要限定范围的读取都需传入标题。
+
 ## UI reference lifecycle & verification / UI 引用生命周期与派发前复核
 
 - **Session-monotonic refs & opaque `snapshot_id`**: Every `get_ui_tree` call publishes a new

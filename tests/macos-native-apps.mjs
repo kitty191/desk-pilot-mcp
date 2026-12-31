@@ -113,7 +113,7 @@ export async function runNativeApps({
 
   async function tree(target) {
     const state = await guard(target)
-    const snapshot = await read('get_ui_tree', { app_name: target.bundle })
+    const snapshot = await read('get_ui_tree', { app_name: target.bundle, window_title: state.title })
     assert.equal(snapshot.pid, state.pid)
     assert.equal(snapshot.window_title, state.title)
     return snapshot
@@ -180,7 +180,7 @@ export async function runNativeApps({
 
   async function capture(target) {
     const active = await activeWindow(target)
-    const { content, data } = await screenshot(target)
+    const { content, data } = await screenshot(target, active.title)
     const png = Buffer.from(content[0].data, 'base64')
     assert.equal(content[0].mimeType, 'image/png')
     assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
@@ -342,7 +342,9 @@ export async function runNativeApps({
       targets.push(folder)
       await open(folder)
       const state = await guard(folder)
-      assert.ok((await read('list_windows')).windows.some(window => window.pid === state.pid && window.title === state.title))
+      const { windows } = await read('list_windows', { window_title: state.title })
+      assert.ok(windows.some(window => window.pid === state.pid && window.window_id === folder.windowID))
+      assert.ok(windows.every(window => window.title === state.title))
       finderReady = true
     })
     for (const name of fileNames) {

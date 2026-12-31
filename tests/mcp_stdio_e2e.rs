@@ -492,6 +492,46 @@ impl McpProcess {
 }
 
 #[test]
+fn stdio_window_title_scopes_read_results() {
+    let mut proc = McpProcess::spawn(&["demo"]);
+    initialize_handshake(&mut proc);
+
+    let missing = json!({"app_name": "DemoApp", "window_title": "main window"});
+    let expected = json!({"app_name": "DemoApp", "window_title": "Main Window"});
+    let windows = proc.call_json(2, "list_windows", json!({"window_title": "Main Window"}));
+    assert_eq!(windows["count"], 1);
+    assert_eq!(windows["windows"][0]["title"], "Main Window");
+    let windows = proc.call_json(3, "list_windows", json!({"window_title": "main window"}));
+    assert_eq!(windows["windows"], json!([]));
+
+    for (id, tool) in [(4, "get_ui_tree"), (5, "take_screenshot")] {
+        let error = proc.call(id, tool, missing.clone(), true);
+        let blocks = error.as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        let text = blocks[0]["text"].as_str().unwrap();
+        let payload: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["code"], "window_not_confirmed");
+        assert!(!text.contains("Main Window"));
+    }
+    proc.call_error_code(6, "click_ref", json!({"ref_id":"@e1"}), "no_snapshot");
+    proc.call_error_code(
+        7,
+        "take_screenshot",
+        json!({"window_title":"Main Window"}),
+        "invalid_arguments",
+    );
+    let tree = proc.call_json(8, "get_ui_tree", expected.clone());
+    assert_eq!(tree["window_title"], "Main Window");
+    assert_eq!(
+        proc.call(9, "take_screenshot", expected, false)[0]["type"],
+        "image"
+    );
+
+    proc.shutdown_and_verify_clean_stdout();
+}
+
+#[test]
 fn stdio_demo_client_smoke() {
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;

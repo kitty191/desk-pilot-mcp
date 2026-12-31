@@ -523,8 +523,8 @@ try {
   } else if (!preflight.accessibility || !preflight.screenRecording) {
     await task('Run macOS application cases', 'Accessibility and Screen Recording are required')
   } else {
-    const screenshot = target => server.call('take_screenshot', {
-      app_name: target.bundle, format: 'png', max_width: 320,
+    const screenshot = (target, title) => server.call('take_screenshot', {
+      app_name: target.bundle, window_title: title, format: 'png', max_width: 320,
     })
     await runNativeApps({
       temp, processLines, read, screenshot, task, until, UnsafeState, cleanup, startServer,

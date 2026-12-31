@@ -112,6 +112,7 @@ unsafe extern "C" {
 
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
+    fn CFEqual(left: CFTypeRef, right: CFTypeRef) -> u8;
     fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
     fn CFStringGetTypeID() -> CFTypeID;
     fn CFArrayGetTypeID() -> CFTypeID;
@@ -715,21 +716,32 @@ unsafe fn ax_get_bounds(element: AXUIElementRef) -> Rect {
     }
 }
 
-fn ax_preferred_window(app: AXUIElementRef) -> Option<CfOwned> {
+fn ax_focused_or_main_window(app: AXUIElementRef) -> Option<CfOwned> {
     unsafe { ax_copy_attr(app, "AXFocusedWindow") }
         .or_else(|| unsafe { ax_copy_attr(app, "AXMainWindow") })
-        .or_else(|| {
-            let arr = unsafe { ax_copy_attr(app, "AXWindows") }?;
-            if unsafe {
-                CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
-            } {
-                let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
-                if !first.is_null() {
-                    return CfOwned::new(unsafe { CFRetain(first) });
-                }
+}
+
+fn ax_preferred_window(app: AXUIElementRef) -> Option<CfOwned> {
+    ax_focused_or_main_window(app).or_else(|| {
+        let arr = unsafe { ax_copy_attr(app, "AXWindows") }?;
+        if unsafe {
+            CFGetTypeID(arr.as_ptr()) == CFArrayGetTypeID() && CFArrayGetCount(arr.as_ptr()) > 0
+        } {
+            let first = unsafe { CFArrayGetValueAtIndex(arr.as_ptr(), 0) };
+            if !first.is_null() {
+                return CfOwned::new(unsafe { CFRetain(first) });
             }
-            None
+        }
+        None
+    })
+}
+
+fn ax_confirm_window_title(app: AXUIElementRef, title: &str) -> Result<CfOwned, PlatformError> {
+    ax_focused_or_main_window(app)
+        .filter(|window| {
+            unsafe { ax_get_string(window.as_ptr(), "AXTitle") }.as_deref() == Some(title)
         })
+        .ok_or(PlatformError::WindowNotConfirmed)
 }
 
 /// Raises and unminimizes an application's main window via Accessibility.
@@ -1153,6 +1165,7 @@ impl MacOsBackend {
     fn read_raw_ui_tree_for_identity(
         &self,
         target: AppIdentity,
+        expected_title: Option<&str>,
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<RawUiTreeCapture, PlatformError> {
@@ -1166,7 +1179,11 @@ impl MacOsBackend {
         unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
 
         // Prefer focused window, then main window, then first AXWindows item, then app element.
-        let root_window = ax_preferred_window(ax_app.as_ptr());
+        let root_window = if let Some(title) = expected_title {
+            Some(ax_confirm_window_title(ax_app.as_ptr(), title)?)
+        } else {
+            ax_preferred_window(ax_app.as_ptr())
+        };
 
         let scan_depth = identity_scan_depth(max_depth);
         let mut visit_budget = max_nodes.saturating_mul(25).max(3000);
@@ -1184,6 +1201,16 @@ impl MacOsBackend {
                     &mut raw_truncated,
                 )
             };
+            if let Some(expected) = expected_title {
+                let current = ax_confirm_window_title(ax_app.as_ptr(), expected)?;
+                if title.as_deref() != Some(expected)
+                    || unsafe { CFEqual(win.as_ptr(), current.as_ptr()) } == 0
+                    || unsafe { ax_get_string(win.as_ptr(), "AXTitle") }.as_deref()
+                        != Some(expected)
+                {
+                    return Err(PlatformError::WindowNotConfirmed);
+                }
+            }
             (title, bounds, node.into_iter().collect::<Vec<_>>())
         } else {
             let title = unsafe { ax_get_string(ax_app.as_ptr(), "AXTitle") };
@@ -1208,6 +1235,33 @@ impl MacOsBackend {
             roots,
             raw_truncated,
         })
+    }
+
+    fn confirmed_screenshot_window(
+        &self,
+        pid: u32,
+        title: &str,
+    ) -> Result<WindowInfo, PlatformError> {
+        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) })
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 1.5) };
+        let window = ax_confirm_window_title(ax_app.as_ptr(), title)?;
+        let bounds = unsafe { ax_get_bounds(window.as_ptr()) };
+        let windows = self.list_windows()?;
+        let mut matches = windows.into_iter().filter(|window| {
+            window.pid == pid
+                && window.window_id != 0
+                && !window.is_minimized
+                && !window.is_stage_manager_thumbnail
+                && window.title == title
+                && !bounds.is_empty()
+                && rects_within_tolerance(window.bounds, bounds, WINDOW_BOUNDS_TOLERANCE)
+        });
+        let matched = matches.next().ok_or(PlatformError::WindowNotConfirmed)?;
+        if matches.next().is_some() {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
+        Ok(matched)
     }
 
     fn event_source(&self) -> Option<CfOwned> {
@@ -1537,6 +1591,7 @@ impl PlatformBackend for MacOsBackend {
     fn read_raw_ui_tree(
         &self,
         app_name: Option<&str>,
+        window_title: Option<&str>,
         max_depth: usize,
         max_nodes: usize,
     ) -> Result<RawUiTreeCapture, PlatformError> {
@@ -1552,7 +1607,7 @@ impl PlatformBackend for MacOsBackend {
             })?
         };
 
-        self.read_raw_ui_tree_for_identity(target, max_depth, max_nodes)
+        self.read_raw_ui_tree_for_identity(target, window_title, max_depth, max_nodes)
     }
 
     fn read_raw_ui_tree_for_pid(
@@ -1586,7 +1641,7 @@ impl PlatformBackend for MacOsBackend {
             )));
         };
 
-        self.read_raw_ui_tree_for_identity(target, max_depth, max_nodes)
+        self.read_raw_ui_tree_for_identity(target, None, max_depth, max_nodes)
     }
 
     fn hit_test_point(&self, point: Point) -> Result<PointHitResult, PlatformError> {
@@ -1686,6 +1741,7 @@ impl PlatformBackend for MacOsBackend {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
+        let mut confirmed_window = None;
         let (origin, logical_width, logical_height, fallback_scale, warning) = match target {
             ScreenshotTarget::FullScreen => {
                 cmd.arg("-R").arg(format!(
@@ -1725,39 +1781,46 @@ impl PlatformBackend for MacOsBackend {
                     None,
                 )
             }
-            ScreenshotTarget::AppWindow { app_name } => {
+            ScreenshotTarget::AppWindow {
+                app_name,
+                window_title,
+            } => {
                 // Resolve via live PID lookup first so English names like "Calculator" or "TextEdit"
                 // match localized macOS windows ("计算器" / "文本编辑") by PID.
                 let resolved_pid = self.find_running_app(&app_name)?.map(|a| a.pid);
-                let q = app_name.trim().to_lowercase();
-                let windows = self.list_windows()?;
-
-                let mut candidates: Vec<&WindowInfo> = if let Some(pid) = resolved_pid {
-                    windows.iter().filter(|w| w.pid == pid).collect()
+                let windows;
+                let win = if let Some(title) = window_title {
+                    self.require_accessibility()?;
+                    let pid = resolved_pid.ok_or(PlatformError::WindowNotConfirmed)?;
+                    let matched = self.confirmed_screenshot_window(pid, &title)?;
+                    &confirmed_window.insert((title, matched)).1
                 } else {
-                    Vec::new()
+                    let q = app_name.trim().to_lowercase();
+                    windows = self.list_windows()?;
+                    let mut candidates: Vec<&WindowInfo> = windows
+                        .iter()
+                        .filter(|w| Some(w.pid) == resolved_pid)
+                        .collect();
+                    if candidates.is_empty() {
+                        candidates = windows
+                            .iter()
+                            .filter(|w| w.app_name.to_lowercase() == q)
+                            .collect();
+                    }
+                    if candidates.is_empty() {
+                        candidates = windows
+                            .iter()
+                            .filter(|w| w.app_name.to_lowercase().contains(&q))
+                            .collect();
+                    }
+                    select_best_window_index(&candidates)
+                        .map(|idx| candidates[idx])
+                        .ok_or_else(|| {
+                            PlatformError::NotFound(format!(
+                                "No visible onscreen window found for application '{app_name}'"
+                            ))
+                        })?
                 };
-                if candidates.is_empty() {
-                    candidates = windows
-                        .iter()
-                        .filter(|w| w.app_name.to_lowercase() == q)
-                        .collect();
-                }
-                if candidates.is_empty() {
-                    candidates = windows
-                        .iter()
-                        .filter(|w| w.app_name.to_lowercase().contains(&q))
-                        .collect();
-                }
-
-                // Prefer frontmost, non-Stage-Manager-thumbnail, largest-area, and earliest Z-order window.
-                let win = select_best_window_index(&candidates)
-                    .map(|idx| candidates[idx])
-                    .ok_or_else(|| {
-                        PlatformError::NotFound(format!(
-                            "No visible onscreen window found for application '{app_name}'"
-                        ))
-                    })?;
 
                 let center = win.bounds.center();
                 let scale = displays
@@ -1794,6 +1857,12 @@ impl PlatformBackend for MacOsBackend {
         let output = cmd.output().map_err(|e| {
             PlatformError::OsError(format!("Failed to invoke /usr/sbin/screencapture: {e}"))
         })?;
+        if let Some((title, expected)) = confirmed_window {
+            let current = self.confirmed_screenshot_window(expected.pid, &title)?;
+            if current.window_id != expected.window_id || current.bounds != expected.bounds {
+                return Err(PlatformError::WindowNotConfirmed);
+            }
+        }
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(PlatformError::OsError(format!(

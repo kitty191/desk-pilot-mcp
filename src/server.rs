@@ -42,6 +42,15 @@ use crate::ui_tree::{
 #[serde(deny_unknown_fields)]
 pub struct EmptyParams {}
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListWindowsParams {
+    /// Return only windows whose OS-reported title matches this exact, case-sensitive string.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
+}
+
 /// Parameters for `focus_app`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +71,11 @@ pub struct GetUiTreeParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
+    /// Require the preferred window of app_name to have this exact, case-sensitive title.
+    /// If the title cannot be verified, return an error without window contents.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
     /// Maximum depth returned to the client (default: 8, range: 1..=20). Verification can scan deeper.
     #[serde(default)]
     #[schemars(range(min = 1, max = 20))]
@@ -148,6 +162,11 @@ pub struct TakeScreenshotParams {
     #[serde(default)]
     #[schemars(extend("pattern" = r"\S"))]
     pub app_name: Option<String>,
+    /// Require the preferred window of app_name to have this exact, case-sensitive title.
+    /// If the title or window identity cannot be verified, return an error without an image.
+    #[serde(default)]
+    #[schemars(extend("pattern" = r"\S"))]
+    pub window_title: Option<String>,
     /// Optional logical-point capture region `{x, y, w, h}`. Cannot be combined with `app_name`.
     #[serde(default)]
     pub region: Option<ScreenshotRegionParam>,
@@ -368,6 +387,18 @@ fn should_use_clipboard(text: &str, mode: TypeTextMode) -> bool {
         TypeTextMode::Direct => false,
         TypeTextMode::Auto => !text.chars().all(|c| c.is_ascii() && !c.is_ascii_control()),
     }
+}
+
+fn validate_window_title(app_name: Option<&str>, title: Option<&str>) -> Result<(), &'static str> {
+    if let Some(title) = title {
+        if title.trim().is_empty() {
+            return Err("window_title must not be blank when specified");
+        }
+        if app_name.is_none() {
+            return Err("window_title requires app_name");
+        }
+    }
+    Ok(())
 }
 
 fn resolve_window_snapshot_context(
@@ -920,15 +951,32 @@ impl DeskPilotServer {
             open_world_hint = false
         )
     )]
-    async fn list_windows(&self, _: Parameters<EmptyParams>) -> Result<CallToolResult, ErrorData> {
+    async fn list_windows(
+        &self,
+        Parameters(params): Parameters<ListWindowsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if params
+            .window_title
+            .as_deref()
+            .is_some_and(|title| title.trim().is_empty())
+        {
+            return Ok(Self::invalid(
+                "window_title must not be blank when specified",
+            ));
+        }
         let backend = Arc::clone(&self.backend);
         let result = tokio::task::spawn_blocking(move || backend.list_windows()).await;
 
         match result {
-            Ok(Ok(windows)) => Ok(CallToolResult::structured(json!({
-                "count": windows.len(),
-                "windows": windows,
-            }))),
+            Ok(Ok(mut windows)) => {
+                if let Some(title) = params.window_title {
+                    windows.retain(|window| window.title == title);
+                }
+                Ok(CallToolResult::structured(json!({
+                    "count": windows.len(),
+                    "windows": windows,
+                })))
+            }
             Ok(Err(err)) => Ok(Self::tool_err(err)),
             Err(join_err) => Ok(Self::tool_err(join_err)),
         }
@@ -1023,12 +1071,23 @@ impl DeskPilotServer {
         {
             return Ok(Self::invalid("app_name must not be blank when specified"));
         }
+        if let Err(message) =
+            validate_window_title(params.app_name.as_deref(), params.window_title.as_deref())
+        {
+            return Ok(Self::invalid(message));
+        }
         let app_name = params.app_name;
+        let window_title = params.window_title;
         let read_seq = self.timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
 
         let backend = Arc::clone(&self.backend);
         let result = tokio::task::spawn_blocking(move || {
-            let capture = backend.read_raw_ui_tree(app_name.as_deref(), max_depth, max_nodes)?;
+            let capture = backend.read_raw_ui_tree(
+                app_name.as_deref(),
+                window_title.as_deref(),
+                max_depth,
+                max_nodes,
+            )?;
             let windows = backend.list_windows().ok();
             let frontmost_pid = backend.get_frontmost_app().ok().flatten().map(|a| a.pid);
             let extracted = extract_ui_tree(
@@ -1442,13 +1501,21 @@ impl DeskPilotServer {
                 "Specify either `app_name` or `region`, not both at the same time.",
             ));
         }
+        if let Err(message) =
+            validate_window_title(params.app_name.as_deref(), params.window_title.as_deref())
+        {
+            return Ok(Self::invalid(message));
+        }
 
         let target = if let Some(app_name) = params.app_name {
             let trimmed = app_name.trim().to_string();
             if trimmed.is_empty() {
                 return Ok(Self::invalid("app_name must not be empty when specified"));
             }
-            ScreenshotTarget::AppWindow { app_name: trimmed }
+            ScreenshotTarget::AppWindow {
+                app_name: trimmed,
+                window_title: params.window_title,
+            }
         } else if let Some(r) = params.region {
             let rect = Rect::new(r.x, r.y, r.w, r.h);
             let backend = Arc::clone(&self.backend);
@@ -1858,6 +1925,7 @@ mod tests {
         // Capture UI tree, then click @e1 ("Submit" button at bounds 200,300 100x40 => center 250,320).
         let tree_res = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                window_title: None,
                 app_name: None,
                 max_depth: None,
                 max_nodes: None,
@@ -2051,6 +2119,7 @@ mod tests {
 
         let tree_res = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                window_title: None,
                 app_name: None,
                 max_depth: None,
                 max_nodes: None,
@@ -2191,6 +2260,7 @@ mod tests {
 
         let res = server
             .take_screenshot(Parameters(TakeScreenshotParams {
+                window_title: None,
                 app_name: None,
                 region: None,
                 max_width: Some(1280),
@@ -2253,6 +2323,7 @@ mod tests {
 
         let tree1 = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                window_title: None,
                 app_name: None,
                 max_depth: None,
                 max_nodes: None,
@@ -2308,6 +2379,7 @@ mod tests {
         }];
         let _tree2 = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                window_title: None,
                 app_name: None,
                 max_depth: None,
                 max_nodes: None,
@@ -2336,6 +2408,7 @@ mod tests {
 
         let tree = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                window_title: None,
                 app_name: None,
                 max_depth: None,
                 max_nodes: None,
