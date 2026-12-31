@@ -156,6 +156,7 @@ pub struct WindowSnapshotContext {
     pub bundle_id: Option<String>,
     pub window_id: Option<u32>,
     pub window_title: Option<String>,
+    pub scoped_title: Option<String>,
     pub window_bounds: Option<Rect>,
     pub window_ambiguous: bool,
 }

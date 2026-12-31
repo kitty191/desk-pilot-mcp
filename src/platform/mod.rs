@@ -212,6 +212,16 @@ pub trait PlatformBackend: Send + Sync + 'static {
         Err(PlatformError::Unsupported("focus an exact window".into()))
     }
 
+    fn restore_window(
+        &self,
+        _pid: u32,
+        _bundle_id: Option<&str>,
+        _window_id: u32,
+        _title: &str,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("restore an exact window".into()))
+    }
+
     fn focused_window(&self, _pid: u32, _title: &str) -> Result<WindowInfo, PlatformError> {
         Err(PlatformError::Unsupported(
             "confirm a focused window".into(),
@@ -570,6 +580,34 @@ impl MockBackend {
         self.actions.lock().unwrap().clone()
     }
 
+    fn select_fixture_window(
+        &self,
+        app: &AppIdentity,
+        title: &str,
+        expected_id: Option<u32>,
+    ) -> Result<(), PlatformError> {
+        let mut windows = self.windows.lock().unwrap();
+        let mut matches = windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| window.pid == app.pid && window.title == title);
+        let (index, selected) = matches.next().ok_or(PlatformError::WindowNotConfirmed)?;
+        if expected_id.is_some_and(|id| selected.window_id != id) || matches.next().is_some() {
+            return Err(PlatformError::WindowNotConfirmed);
+        }
+        let mut window = windows.remove(index);
+        for other in windows.iter_mut() {
+            other.is_frontmost = false;
+        }
+        window.is_frontmost = true;
+        window.is_minimized = false;
+        window.is_stage_manager_thumbnail = false;
+        windows.insert(0, window);
+        drop(windows);
+        *self.frontmost_app.lock().unwrap() = Some(app.clone());
+        Ok(())
+    }
+
     fn bring_pid_windows_to_front(&self, pid: u32) {
         let mut windows = self.windows.lock().unwrap();
         let mut front_marked = false;
@@ -697,26 +735,22 @@ impl PlatformBackend for MockBackend {
             .find(|app| app.matches_query(app_name))
             .cloned()
             .ok_or(PlatformError::WindowNotConfirmed)?;
-        let mut windows = self.windows.lock().unwrap();
-        let mut matches = windows
-            .iter()
-            .enumerate()
-            .filter(|(_, window)| window.pid == app.pid && window.title == title);
-        let index = matches.next().ok_or(PlatformError::WindowNotConfirmed)?.0;
-        if matches.next().is_some() {
-            return Err(PlatformError::WindowNotConfirmed);
-        }
-        let mut window = windows.remove(index);
-        for other in windows.iter_mut() {
-            other.is_frontmost = false;
-        }
-        window.is_frontmost = true;
-        window.is_minimized = false;
-        window.is_stage_manager_thumbnail = false;
-        windows.insert(0, window);
-        drop(windows);
-        *self.frontmost_app.lock().unwrap() = Some(app.clone());
+        self.select_fixture_window(&app, title, None)?;
         Ok(app)
+    }
+
+    fn restore_window(
+        &self,
+        pid: u32,
+        bundle_id: Option<&str>,
+        window_id: u32,
+        title: &str,
+    ) -> Result<(), PlatformError> {
+        let app = self
+            .resolve_identity_for_pid(pid)
+            .filter(|app| bundle_id.is_none_or(|id| app.bundle_id.as_deref() == Some(id)))
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        self.select_fixture_window(&app, title, Some(window_id))
     }
 
     fn focus_app(
@@ -745,7 +779,6 @@ impl PlatformBackend for MockBackend {
         self.bring_pid_windows_to_front(identity.pid);
         Ok(identity)
     }
-
     fn focus_pid(&self, pid: u32) -> Result<AppIdentity, PlatformError> {
         let hook = self.hooks.lock().unwrap().on_focus_pid.pop_front();
         if let Some(cb) = hook {
