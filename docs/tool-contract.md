@@ -174,8 +174,8 @@ Editors can transform direct keystrokes through capitalization, substitution or 
 text features. To insert an exact literal in such an editor, request `mode: "clipboard"` and
 verify the resulting text. For example, TextEdit can capitalize the first word when typing directly.
 
-Clipboard mode backs up text or an empty clipboard. A failed backup, multiple items or non-text-only
-data stop the operation before paste. Formatting and other representations of text may be lost.
+On macOS, clipboard mode backs up an empty clipboard or one item containing only UTF-8 plain
+text. Multiple items and additional formats return `clipboard_unsupported` before paste.
 `clipboard_changed` stops input when a conflicting copy is detected. `clipboard_restore_failed`
 means temporary text might remain. Inspect both the clipboard and the target before further action.
 External clipboard writes and forced process termination can still race cleanup.
@@ -187,8 +187,8 @@ External clipboard writes and forced process termination can still race cleanup.
 编辑器可能对直接输入应用自动大写、替换或其他文本处理。需要原样写入时，在这类编辑器中显式使用
 `mode: "clipboard"` 并核对输入结果。例如 TextEdit 可能在直接输入时自动大写首词。
 
-剪贴板模式可恢复文本或空状态。备份失败、多条目或只有非文本内容时停止粘贴。富文本格式等
-附加内容可能丢失。检测到其他复制操作会以 `clipboard_changed` 停止。收到
+macOS 剪贴板模式可备份空状态或仅含 UTF-8 纯文本的单条目。检测到多个条目或附加格式时，
+会在粘贴前返回 `clipboard_unsupported`。检测到其他复制操作会以 `clipboard_changed` 停止。收到
 `clipboard_restore_failed` 时临时文本可能残留，请检查剪贴板和目标内容，避免重复输入。
 外部写入和进程强制终止仍可能打断恢复。
 

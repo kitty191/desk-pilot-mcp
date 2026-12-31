@@ -35,9 +35,13 @@ export async function runNativeApps({
     return result
   }
 
-  async function clipboardEmpty() {
+  async function clipboardStatus() {
     observer.send(JSON.stringify({ command: 'clipboard-status' }))
-    return (await observer.next()).empty === true
+    return observer.next()
+  }
+
+  async function clipboardEmpty() {
+    return (await clipboardStatus()).empty === true
   }
 
   async function open(target, { background = false } = {}) {
@@ -305,7 +309,16 @@ export async function runNativeApps({
       await waitForStableWindow(text)
       const snapshot = await tree(text)
       assert.ok(snapshot.elements.some(node => node.role === 'TextArea'))
+      const clipboard = await clipboardStatus()
+      if (clipboard.unsupported) {
+        const state = await guard(text, current => current.editorFocused)
+        const parameters = { app_name: text.bundle, window_title: state.title, text: '验收测试', mode: 'clipboard' }
+        await assert.rejects(() => read('type_text', parameters), { code: 'clipboard_unsupported' })
+        assert.equal((await clipboardStatus()).changeCount, clipboard.changeCount)
+        assert.equal((await guard(text)).value, state.value)
+      }
       textReady = true
+      return { rejectedUnsupportedClipboard: clipboard.unsupported === true }
     })
     for (const [name, value, mode = 'direct'] of samples) {
       const blocked = !textReady ? 'Temporary editor unavailable' :

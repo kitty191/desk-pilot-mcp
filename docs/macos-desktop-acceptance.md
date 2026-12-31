@@ -301,3 +301,12 @@ system clipboard.
 更新后的基准套件按精确标题在两个临时 TextEdit 窗口之间切换。备用窗口聚焦时，发给主窗口
 的快捷键和文本输入均被拒绝，备用文档保持原内容。Safari 滚动通过派发前的窗口标题和坐标
 遮挡校验。此次通过 34 项（含清理），7 项粘贴用例因系统剪贴板已有内容而未执行。
+
+DeepSeek Harness and Codex each repeated the scoped suite with the same 34 passed and seven
+blocked checks. A separate reference rerun confirmed that an item with several pasteboard
+formats produced `clipboard_unsupported` and left the pasteboard change count and temporary
+TextEdit document intact.
+
+DeepSeek Harness 和 Codex 各复跑一轮限定窗口的用例，也都通过 34 项，7 项因剪贴板占用
+跳过。基准客户端进一步确认，系统剪贴板含有多种格式时，粘贴请求返回
+`clipboard_unsupported`，剪贴板变更计数和临时 TextEdit 文档保持原样。
