@@ -1260,6 +1260,13 @@ impl MacOsBackend {
                 {
                     return Err(PlatformError::WindowNotConfirmed);
                 }
+                let current_bounds = unsafe { ax_get_bounds(current.as_ptr()) };
+                if bounds.is_some_and(|before| {
+                    current_bounds.is_empty()
+                        || !rects_within_tolerance(before, current_bounds, WINDOW_BOUNDS_TOLERANCE)
+                }) {
+                    return Err(PlatformError::WindowNotConfirmed);
+                }
             }
             (title, bounds, node.into_iter().collect::<Vec<_>>())
         } else {
@@ -1602,15 +1609,24 @@ impl PlatformBackend for MacOsBackend {
             ax_perform_action(window.as_ptr(), "AXRaise");
         }
         let deadline = Instant::now() + Duration::from_millis(700);
+        let mut previous = None;
         loop {
-            if let Some(focused) = unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+            let frame = if let Some(focused) =
+                unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
                 && unsafe { CFEqual(focused.as_ptr(), window.as_ptr()) } != 0
-                && self.focused_window(target.pid, title).is_ok()
+                && let Ok(current) = self.focused_window(target.pid, title)
                 && let Some(front) = self.get_frontmost_app()?
                 && front.pid == target.pid
             {
-                return Ok(front);
-            }
+                let frame = (current.window_id, current.bounds);
+                if previous == Some(frame) {
+                    return Ok(front);
+                }
+                Some(frame)
+            } else {
+                None
+            };
+            previous = frame;
             if Instant::now() >= deadline {
                 return Err(PlatformError::WindowNotConfirmed);
             }

@@ -331,3 +331,24 @@ and `click_ref`, with independent confirmation of the selected file.
 
 加入 Finder 图标支持后，基准套件通过 35 项应用用例和 6 项清理检查。六个文件均使用
 `roles: ["FileItem"]` 的 `get_ui_tree` 和 `click_ref` 完成选择，独立观察器核对了结果。
+
+Antigravity Desktop returned only the six Finder icons and selected `Alpha.txt`
+by reference. The independent observer verified the selection. Antigravity also read
+the offline Safari form, clicked its Submit button, and read back `submitted=1, moved=0`.
+The observer independently read the same counter. Two subsequent Move button attempts
+returned `target_changed` after the window geometry changed, leaving the counter at
+`submitted=1, moved=0`.
+
+Antigravity Desktop 仅返回六个 Finder 文件图标，并通过引用选中 `Alpha.txt`。独立观察器
+核对了选中状态。Antigravity 也读取了 Safari 离线表单，点击提交按钮并读回
+`submitted=1, moved=0`，独立观察器核对一致。随后两次尝试点击移动按钮时，窗口几何变化
+触发了 `target_changed`，计数保持 `submitted=1, moved=0`。
+
+After scoped focus was changed to wait for two matching window frames and scoped reads
+began rechecking bounds after traversal, reference stdio, DeepSeek Harness and Codex
+each passed all 35 application cases and six cleanup checks. Every run used references
+for all six Finder selections.
+
+限定窗口的聚焦改为连续两次确认窗口几何，读树改为在遍历后复核边界。基准 stdio、
+DeepSeek Harness 和 Codex 各通过 35 项应用用例和 6 项清理检查。每轮均通过引用
+选中了六个 Finder 测试文件。
