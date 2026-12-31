@@ -1187,6 +1187,57 @@ impl MacOsBackend {
         })
     }
 
+    fn raise_verified_window(
+        &self,
+        pid: u32,
+        title: &str,
+        expected_id: Option<u32>,
+    ) -> Result<AppIdentity, PlatformError> {
+        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) })
+            .ok_or(PlatformError::WindowNotConfirmed)?;
+        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 0.15) };
+        let window = ax_unique_window(ax_app.as_ptr(), title)?;
+        if !self
+            .get_frontmost_app()?
+            .is_some_and(|front| front.pid == pid)
+        {
+            ns_activate_running_pid(pid).ok_or(PlatformError::WindowNotConfirmed)?;
+        }
+        unsafe {
+            ax_set_attr(ax_app.as_ptr(), "AXFrontmost", kCFBooleanTrue);
+            if ax_get_bool(window.as_ptr(), "AXMinimized") == Some(true) {
+                ax_set_attr(window.as_ptr(), "AXMinimized", kCFBooleanFalse);
+            }
+            ax_set_attr(window.as_ptr(), "AXMain", kCFBooleanTrue);
+            ax_perform_action(window.as_ptr(), "AXRaise");
+        }
+        let deadline = Instant::now() + Duration::from_millis(700);
+        let mut previous = None;
+        loop {
+            let frame = if let Some(focused) =
+                unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
+                && unsafe { CFEqual(focused.as_ptr(), window.as_ptr()) } != 0
+                && let Ok(current) = self.focused_window(pid, title)
+                && expected_id.is_none_or(|id| id == current.window_id)
+                && let Some(front) = self.get_frontmost_app()?
+                && front.pid == pid
+            {
+                let frame = (current.window_id, current.bounds);
+                if previous == Some(frame) {
+                    return Ok(front);
+                }
+                Some(frame)
+            } else {
+                None
+            };
+            previous = frame;
+            if Instant::now() >= deadline {
+                return Err(PlatformError::WindowNotConfirmed);
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    }
+
     fn wait_for_expanded_window(&self, pid: u32, focus_deadline: Instant) {
         let deadline = focus_deadline.min(Instant::now() + Duration::from_millis(650));
         let Some(ax_app) = CfOwned::new(unsafe { AXUIElementCreateApplication(pid as i32) }) else {
@@ -1591,47 +1642,31 @@ impl PlatformBackend for MacOsBackend {
         let target = self
             .find_running_app(app_name)?
             .ok_or(PlatformError::WindowNotConfirmed)?;
-        let ax_app = CfOwned::new(unsafe { AXUIElementCreateApplication(target.pid as i32) })
-            .ok_or(PlatformError::WindowNotConfirmed)?;
-        unsafe { AXUIElementSetMessagingTimeout(ax_app.as_ptr(), 0.15) };
-        let window = ax_unique_window(ax_app.as_ptr(), title)?;
-        if !self
-            .get_frontmost_app()?
-            .is_some_and(|front| front.pid == target.pid)
-        {
-            self.activate_and_verify_pid(target.pid)?;
+        self.raise_verified_window(target.pid, title, None)
+    }
+
+    fn restore_window(
+        &self,
+        pid: u32,
+        bundle_id: Option<&str>,
+        window_id: u32,
+        title: &str,
+    ) -> Result<(), PlatformError> {
+        self.require_accessibility()?;
+        let app = ns_running_app_for_pid(pid).ok_or(PlatformError::WindowNotConfirmed)?;
+        if bundle_id.is_some_and(|id| app.bundle_id.as_deref() != Some(id)) {
+            return Err(PlatformError::WindowNotConfirmed);
         }
-        unsafe {
-            if ax_get_bool(window.as_ptr(), "AXMinimized") == Some(true) {
-                ax_set_attr(window.as_ptr(), "AXMinimized", kCFBooleanFalse);
-            }
-            ax_set_attr(window.as_ptr(), "AXMain", kCFBooleanTrue);
-            ax_perform_action(window.as_ptr(), "AXRaise");
+        let windows = self.query_windows(false)?;
+        if !windows.iter().any(|window| {
+            window.pid == pid
+                && window.window_id == window_id
+                && (window.title.is_empty() || window.title == title)
+        }) {
+            return Err(PlatformError::WindowNotConfirmed);
         }
-        let deadline = Instant::now() + Duration::from_millis(700);
-        let mut previous = None;
-        loop {
-            let frame = if let Some(focused) =
-                unsafe { ax_copy_attr(ax_app.as_ptr(), "AXFocusedWindow") }
-                && unsafe { CFEqual(focused.as_ptr(), window.as_ptr()) } != 0
-                && let Ok(current) = self.focused_window(target.pid, title)
-                && let Some(front) = self.get_frontmost_app()?
-                && front.pid == target.pid
-            {
-                let frame = (current.window_id, current.bounds);
-                if previous == Some(frame) {
-                    return Ok(front);
-                }
-                Some(frame)
-            } else {
-                None
-            };
-            previous = frame;
-            if Instant::now() >= deadline {
-                return Err(PlatformError::WindowNotConfirmed);
-            }
-            thread::sleep(Duration::from_millis(30));
-        }
+        self.raise_verified_window(pid, title, Some(window_id))?;
+        Ok(())
     }
 
     fn focused_window(&self, pid: u32, title: &str) -> Result<WindowInfo, PlatformError> {

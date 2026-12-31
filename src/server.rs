@@ -432,13 +432,29 @@ fn resolve_window_snapshot_context(
     extracted: &ExtractedUiTree,
     windows: Option<&[WindowInfo]>,
     frontmost_pid: Option<u32>,
+    scoped_title: Option<String>,
 ) -> WindowSnapshotContext {
     let window_title = extracted.snapshot.window_title.clone();
     let window_bounds = extracted.window_bounds;
     let mut window_id = None;
     let mut window_ambiguous = false;
 
-    if let Some(windows) = windows {
+    if let Some(title) = scoped_title.as_deref() {
+        if let (Some(windows), Some(bounds)) = (windows, window_bounds) {
+            let mut candidates = windows.iter().filter(|window| {
+                window.pid == pid
+                    && window.window_id != 0
+                    && !window.is_minimized
+                    && !window.is_stage_manager_thumbnail
+                    && (window.title.is_empty() || window.title == title)
+                    && rects_within_tolerance(window.bounds, bounds, WINDOW_BOUNDS_TOLERANCE)
+            });
+            let matched = candidates.next();
+            if candidates.next().is_none() {
+                window_id = matched.map(|window| window.window_id);
+            }
+        }
+    } else if let Some(windows) = windows {
         let mut candidates: Vec<&WindowInfo> = windows
             .iter()
             .filter(|w| w.pid == pid && !w.is_minimized && !w.is_stage_manager_thumbnail)
@@ -490,6 +506,7 @@ fn resolve_window_snapshot_context(
         bundle_id,
         window_id,
         window_title,
+        scoped_title,
         window_bounds,
         window_ambiguous,
     }
@@ -586,7 +603,11 @@ fn verify_live_window_and_occlusion<'a>(
         .into());
     }
 
-    if let Some(ref exp_title) = resolved.window.window_title
+    if let Some(exp_title) = resolved
+        .window
+        .scoped_title
+        .as_ref()
+        .or(resolved.window.window_title.as_ref())
         && !active_win.title.is_empty()
         && active_win.title != *exp_title
     {
@@ -1178,6 +1199,7 @@ impl DeskPilotServer {
                 &extracted,
                 windows.as_deref(),
                 frontmost_pid,
+                window_title,
             );
             Ok::<_, crate::platform::PlatformError>((extracted, window_ctx))
         })
@@ -1316,6 +1338,11 @@ impl DeskPilotServer {
                     .into(),
             )));
         }
+        if resolved.window.scoped_title.is_some() && resolved.window.window_id.is_none() {
+            return Ok(Self::tool_err(UiTreeError::TargetChanged(
+                "The scoped snapshot could not be matched to a unique visible window. Focus the requested window and capture a fresh snapshot.".into(),
+            )));
+        }
 
         let _mutation_guard = self.mutation_lock.lock().await;
 
@@ -1383,6 +1410,9 @@ impl DeskPilotServer {
             let clock = Arc::clone(&self.clock);
             let expected_snapshot_id = resolved.snapshot_id.clone();
             let owner_pid = resolved.pid;
+            let scoped_title = resolved.window.scoped_title.clone();
+            let window_id = resolved.window.window_id;
+            let bundle_id = resolved.window.bundle_id.clone();
             let focus_check = tokio::task::spawn_blocking(move || -> Result<bool, ToolError> {
                 Self::check_cursor(backend_focus.as_ref(), &config)?;
                 let current = Self::active_app(backend_focus.as_ref())?;
@@ -1402,9 +1432,12 @@ impl DeskPilotServer {
                         REF_CACHE_TTL,
                     )?;
                 }
-                backend_focus
-                    .focus_pid(owner_pid)
-                    .map_err(ToolError::Platform)?;
+                if let Some(title) = scoped_title.as_deref() {
+                    let id = window_id.ok_or(crate::platform::PlatformError::WindowNotConfirmed)?;
+                    backend_focus.restore_window(owner_pid, bundle_id.as_deref(), id, title)?;
+                } else {
+                    backend_focus.focus_pid(owner_pid)?;
+                }
                 {
                     let seq = timeline_seq.fetch_add(1, Ordering::AcqRel) + 1;
                     let mut cache = ui_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -1490,6 +1523,18 @@ impl DeskPilotServer {
                 let post_windows = backend.list_windows()?;
                 let post_active_win = verify_live_window_and_occlusion(&expected, &post_windows)?;
                 verify_live_window_ax_consistency(post_active_win, &live_extracted)?;
+                if let Some(title) = expected.window.scoped_title.as_deref() {
+                    let focused = backend.focused_window(expected.pid, title)?;
+                    if Some(focused.window_id) != expected.window.window_id
+                        || !rects_within_tolerance(
+                            focused.bounds,
+                            post_active_win.bounds,
+                            WINDOW_BOUNDS_TOLERANCE,
+                        )
+                    {
+                        return Err(crate::platform::PlatformError::WindowNotConfirmed.into());
+                    }
+                }
 
                 // Final safety, frontmost, and snapshot currency check immediately before the
                 // first pointer side effect, catching any change that occurred during AX walk

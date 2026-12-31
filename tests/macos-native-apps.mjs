@@ -413,9 +413,28 @@ export async function runNativeApps({
     await task('Safari: submit the local form through an accessibility reference', !safariReady && 'Local Safari form unavailable', async () => {
       const ref = reference(await tree(page), 'P6 Submit form')
       await guard(page)
-      assert.equal((await read('click_ref', ref)).clicked, true)
+      const editor = await observe(text)
+      if (editor.present) {
+        // Use a separate client so the focus change does not replace this client's snapshot.
+        const peer = await startServer()
+        try {
+          const { data } = await peer.call('focus_app', { app_name: text.bundle, window_title: editor.title })
+          assert.equal(data.app.pid, editor.pid)
+          const state = await guard(text)
+          assert.equal(state.value, editor.value)
+        } finally {
+          assert.equal(await peer.stop(), true)
+        }
+      }
+      const result = await read('click_ref', ref)
+      assert.equal(result.clicked, true)
+      if (editor.present) {
+        assert.equal(result.refocused, true)
+        assert.equal((await observe(text)).value, editor.value)
+      }
       await until(() => observe(page, stateLabel), state => state.value === 'submitted=1, moved=0',
         'Click did not update the form')
+      return { recoveredFromOtherApp: editor.present === true }
     })
     await task('Safari: reject a reference after the page moves the button', !safariReady && 'Local Safari form unavailable', async () => {
       const before = await observe(page, stateLabel)

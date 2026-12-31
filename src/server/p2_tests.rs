@@ -819,6 +819,68 @@ async fn t05_unobserved_ui_changes_disappeared_disabled_off_display_occluded_and
 // T06: Host focus theft: recovery ok, recovery failure, wrong frontmost, permission denied
 // ---------------------------------------------------------------------------
 #[tokio::test]
+async fn scoped_click_restores_only_the_window_bound_at_snapshot_time() {
+    for same_window in [true, false] {
+        let mock = Arc::new(MockBackend::new());
+        let server = DeskPilotServer::new(fast_live_config(), mock.clone());
+        let tree = server
+            .get_ui_tree(Parameters(GetUiTreeParams {
+                app_name: Some("DemoApp".into()),
+                window_title: Some("Main Window".into()),
+                roles: Vec::new(),
+                max_depth: None,
+                max_nodes: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tree.is_error, Some(false));
+        let tree = parse_result_json(&tree);
+        {
+            let mut windows = mock.windows.lock().unwrap();
+            windows[0].is_frontmost = false;
+            if !same_window {
+                windows[0].window_id = 103;
+            }
+            let mut second = windows[0].clone();
+            second.title = "Other Window".into();
+            second.window_id = 102;
+            windows.insert(0, second);
+        }
+        *mock.frontmost_app.lock().unwrap() = Some(AppIdentity {
+            name: "Host".into(),
+            pid: 9999,
+            bundle_name: None,
+            bundle_id: None,
+        });
+
+        let result = click(
+            &server,
+            tree["elements"][0]["ref_id"].as_str().unwrap(),
+            tree["snapshot_id"].as_str(),
+            ClickButtonParam::Left,
+            None,
+        )
+        .await;
+        if same_window {
+            assert_eq!(result.is_error, Some(false), "{result:?}");
+            assert_eq!(parse_result_json(&result)["refocused"], true);
+            assert_eq!(mock.windows.lock().unwrap()[0].window_id, 101);
+            assert!(matches!(
+                mock.recorded_actions().as_slice(),
+                [RecordedAction::MouseClick { .. }]
+            ));
+        } else {
+            assert_error_code(&result, "window_not_confirmed");
+            assert!(mock.recorded_actions().is_empty());
+            assert_eq!(
+                mock.frontmost_app.lock().unwrap().as_ref().unwrap().pid,
+                9999
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn t06_host_focus_theft_recovery_success_failure_wrong_frontmost_and_permission_denied() {
     let steal_focus = |mock: &MockBackend| {
         let host = AppIdentity {
