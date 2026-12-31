@@ -90,6 +90,11 @@ pub struct GetUiTreeParams {
     #[schemars(range(min = 1, max = 500))]
     #[schemars(extend("default" = 150))]
     pub max_nodes: Option<usize>,
+    /// Return only these case-sensitive normalized roles, such as ["FileItem"] or ["Button"].
+    /// Omit or pass [] for every role.
+    #[serde(default)]
+    #[schemars(length(max = 32))]
+    pub roles: Vec<String>,
 }
 
 /// Mouse button choice for `click_ref`.
@@ -703,7 +708,13 @@ fn verify_point_hit_result(
     result: PointHitResult,
 ) -> Result<(), ToolError> {
     let hit = match result {
-        PointHitResult::Unsupported => return Ok(()),
+        PointHitResult::Unsupported if resolved.fingerprint.role != "FileItem" => return Ok(()),
+        PointHitResult::Unsupported => {
+            return Err(UiTreeError::TargetChanged(
+                "Accessibility hit-testing could not verify the Finder item.".into(),
+            )
+            .into());
+        }
         PointHitResult::NoElement => {
             return Err(UiTreeError::TargetChanged(format!(
                 "accessibility hit-test reported no element at target click point ({:.1}, {:.1}).",
@@ -759,6 +770,21 @@ fn verify_point_hit_result(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if resolved.fingerprint.role == "FileItem" {
+        if raw_role == "AXImage"
+            && hit.subrole.as_deref() == Some("AXFinderItem")
+            && hit_id.is_some()
+            && hit_id == resolved.fingerprint.identifier.as_deref()
+            && rects_within_tolerance(hit_bounds, resolved.element.bounds, TARGET_BOUNDS_TOLERANCE)
+        {
+            return Ok(());
+        }
+        return Err(UiTreeError::TargetChanged(
+            "Accessibility hit-testing did not identify the expected Finder item.".into(),
+        )
+        .into());
+    }
 
     // 1. Independent interactive control: must match role, subrole, identifier, title, and bounds.
     if let Some(hit_role) = normalize_interactive_role(raw_role, hit.subrole.as_deref()) {
@@ -1101,6 +1127,14 @@ impl DeskPilotServer {
         if !(1..=20).contains(&max_depth) || !(1..=500).contains(&max_nodes) {
             return Ok(Self::invalid("Use max_depth 1..=20 and max_nodes 1..=500."));
         }
+        if params.roles.len() > 32
+            || params
+                .roles
+                .iter()
+                .any(|role| role.is_empty() || role.trim() != role)
+        {
+            return Ok(Self::invalid("Use up to 32 nonblank exact role names"));
+        }
         if params
             .app_name
             .as_deref()
@@ -1135,6 +1169,7 @@ impl DeskPilotServer {
                 capture.window_bounds,
                 max_depth,
                 max_nodes,
+                &params.roles,
                 capture.raw_truncated,
             );
             let window_ctx = resolve_window_snapshot_context(
@@ -1434,6 +1469,7 @@ impl DeskPilotServer {
                     live_capture.window_bounds,
                     expected.max_depth,
                     expected.max_nodes,
+                    &[],
                     live_capture.raw_truncated,
                 );
                 verify_live_window_ax_consistency(active_win, &live_extracted)?;
@@ -2000,6 +2036,7 @@ mod tests {
         // Capture UI tree, then click @e1 ("Submit" button at bounds 200,300 100x40 => center 250,320).
         let tree_res = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                roles: Vec::new(),
                 window_title: None,
                 app_name: None,
                 max_depth: None,
@@ -2197,6 +2234,7 @@ mod tests {
 
         let tree_res = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                roles: Vec::new(),
                 window_title: None,
                 app_name: None,
                 max_depth: None,
@@ -2405,6 +2443,7 @@ mod tests {
 
         let tree1 = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                roles: Vec::new(),
                 window_title: None,
                 app_name: None,
                 max_depth: None,
@@ -2461,6 +2500,7 @@ mod tests {
         }];
         let _tree2 = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                roles: Vec::new(),
                 window_title: None,
                 app_name: None,
                 max_depth: None,
@@ -2490,6 +2530,7 @@ mod tests {
 
         let tree = server
             .get_ui_tree(Parameters(GetUiTreeParams {
+                roles: Vec::new(),
                 window_title: None,
                 app_name: None,
                 max_depth: None,

@@ -115,15 +115,15 @@ export async function runNativeApps({
     return read('type_text', { app_name: target.bundle, window_title: state.title, text, mode })
   }
 
-  async function tree(target) {
+  async function tree(target, options = {}) {
     const state = await guard(target)
-    const snapshot = await read('get_ui_tree', { app_name: target.bundle, window_title: state.title })
+    const snapshot = await read('get_ui_tree', { app_name: target.bundle, window_title: state.title, ...options })
     assert.equal(snapshot.pid, state.pid)
     assert.equal(snapshot.window_title, state.title)
     return snapshot
   }
 
-  async function selectFile(target, name) {
+  async function selectFileByPoint(target, name) {
     const active = await guard(target)
     const file = await observe(target, name)
     assert.ok(file.focused && file.points?.length > 0,
@@ -138,6 +138,18 @@ export async function runNativeApps({
       'Expected Finder window did not cover the target point')
     await guard(target)
     await read('mouse_action', { action: 'click', ...point })
+  }
+
+  async function selectFile(target, name) {
+    const snapshot = await tree(target, { roles: ['FileItem'] })
+    if (snapshot.elements.length) {
+      const items = snapshot.elements.filter(item => item.title === name || item.title === name.slice(0, -4))
+      assert.equal(items.length, 1, 'Finder did not expose a unique reference for the test file')
+      const result = await read('click_ref', { ref_id: items[0].ref_id, snapshot_id: snapshot.snapshot_id })
+      assert.equal(result.clicked, true)
+    } else {
+      await selectFileByPoint(target, name)
+    }
     try {
       await until(() => observe(target), state => state.selected?.some(label =>
         label === name || label === name.split('.')[0] || label.startsWith(name + ',')),
@@ -146,6 +158,7 @@ export async function runNativeApps({
       if (error instanceof UnsafeState) throw error
       assert.fail(`${error.message}: ${JSON.stringify((await observe(target)).selected)}`)
     }
+    return { usedFileReference: snapshot.elements.length > 0 }
   }
 
   function reference(snapshot, title) {
@@ -165,7 +178,7 @@ export async function runNativeApps({
   async function waitForStableWindow(target) {
     const dimensions = ['x', 'y', 'width', 'height']
     let previous
-    await until(async () => {
+    return until(async () => {
       const state = await observe(target)
       if (!state.focused || !state.windowBounds) return null
       const { windows } = await read('list_windows')
@@ -197,17 +210,24 @@ export async function runNativeApps({
   }
 
   async function close(target) {
-    const state = await observe(target)
+    let state = await observe(target)
     if (!state.present && !state.tabStillPresent) return
     if (target.bundle === FINDER.bundle) {
       assert.notEqual(target.windowID, undefined, 'Finder test target did not get a new window')
     }
-    if (!state.focused && state.focusedWindow) {
-      await read('focus_app', { app_name: target.bundle })
+    if (!state.present) {
+      await open(target)
+      state = await observe(target)
+    }
+    if (!state.focused) {
+      const result = await read('focus_app', { app_name: target.bundle, window_title: state.title })
+      assert.equal(result.app.pid, state.pid)
       await until(() => observe(target), observed => observed.focused && observed.present,
         'Known temporary window did not regain focus')
-    } else if (!state.focused) {
-      await open(target)
+    }
+    const active = await waitForStableWindow(target)
+    if (target.bundle === FINDER.bundle) {
+      assert.equal(active.window_id, target.windowID)
     }
     if (target.bundle === TEXTEDIT.bundle) await key(target, ['cmd', 's'])
     await key(target, ['cmd', 'w'])
@@ -371,8 +391,9 @@ export async function runNativeApps({
     })
     for (const name of fileNames) {
       await task(`Finder: select ${name} and verify the selected file`, !finderReady && 'Temporary Finder folder unavailable', async () => {
-        await selectFile(folder, name)
+        const selection = await selectFile(folder, name)
         assert.ok(existsSync(join(folder.path, name)))
+        return selection
       })
     }
     await task('Finder: capture the temporary folder window', !finderReady && 'Temporary Finder folder unavailable', () => capture(folder))

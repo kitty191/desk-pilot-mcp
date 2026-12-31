@@ -317,3 +317,17 @@ verified all seven paste cases and confirmed that the clipboard returned to empt
 
 在系统剪贴板清空后，基准 stdio、DeepSeek Harness 和 Codex 在 `8aa65eb` 上各通过
 35 项应用用例和 6 项清理检查。每轮均完成七项粘贴验证，并确认剪贴板恢复为空。
+
+Antigravity Desktop discovered exactly one temporary Finder window by title, matching the
+window ID independently recorded by the macOS observer. Its scoped `focus_app` call made
+the same window the focused Finder window.
+
+Antigravity Desktop 按标题只发现一个临时 Finder 窗口，窗口 ID 与 macOS 独立观察器的记录
+一致。随后通过限定标题的 `focus_app` 将该窗口切为 Finder 的焦点窗口。
+
+The reference suite passed 35 application cases and six cleanup checks after Finder icon
+support was added. All six file selections used `get_ui_tree` with `roles: ["FileItem"]`
+and `click_ref`, with independent confirmation of the selected file.
+
+加入 Finder 图标支持后，基准套件通过 35 项应用用例和 6 项清理检查。六个文件均使用
+`roles: ["FileItem"]` 的 `get_ui_tree` 和 `click_ref` 完成选择，独立观察器核对了结果。

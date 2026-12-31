@@ -119,6 +119,8 @@ unsafe extern "C" {
     fn CFDictionaryGetTypeID() -> CFTypeID;
     fn CFNumberGetTypeID() -> CFTypeID;
     fn CFBooleanGetTypeID() -> CFTypeID;
+    fn CFURLGetTypeID() -> CFTypeID;
+    fn CFURLGetString(url: CFTypeRef) -> CFStringRef;
     fn CFStringCreateWithBytes(
         alloc: CFTypeRef,
         bytes: *const u8,
@@ -676,6 +678,32 @@ unsafe fn ax_control_title(element: AXUIElementRef) -> Option<String> {
         })
 }
 
+// Finder's icon view exposes selectable entries as images with a file URL.
+fn ax_finder_item_url(element: AXUIElementRef) -> Option<String> {
+    let url = unsafe { ax_copy_attr(element, "AXURL") }?;
+    let value = if unsafe { CFGetTypeID(url.as_ptr()) == CFURLGetTypeID() } {
+        unsafe { CFURLGetString(url.as_ptr()) }
+    } else {
+        url.as_ptr()
+    };
+    unsafe { cf_string_to_rust(value) }.filter(|url| url.starts_with("file://"))
+}
+
+fn ax_control_identity(
+    element: AXUIElementRef,
+    finder_image: bool,
+) -> (Option<String>, Option<String>) {
+    if finder_image && let Some(url) = ax_finder_item_url(element) {
+        return (Some("AXFinderItem".to_owned()), Some(url));
+    }
+    unsafe {
+        (
+            ax_get_string(element, "AXSubrole"),
+            ax_get_string(element, "AXIdentifier"),
+        )
+    }
+}
+
 unsafe fn ax_get_bool(element: AXUIElementRef, attr: &str) -> Option<bool> {
     let owned = unsafe { ax_copy_attr(element, attr) }?;
     unsafe { cf_bool_to_rust(owned.as_ptr()) }
@@ -788,6 +816,7 @@ fn ax_raise_app_windows(pid: u32) {
 
 unsafe fn walk_ax_element(
     element: AXUIElementRef,
+    is_finder: bool,
     depth: usize,
     max_depth: usize,
     remaining_budget: &mut usize,
@@ -803,8 +832,7 @@ unsafe fn walk_ax_element(
     *remaining_budget -= 1;
 
     let role = unsafe { ax_get_string(element, "AXRole") }.unwrap_or_else(|| "AXUnknown".into());
-    let subrole = unsafe { ax_get_string(element, "AXSubrole") };
-    let identifier = unsafe { ax_get_string(element, "AXIdentifier") };
+    let (subrole, identifier) = ax_control_identity(element, is_finder && role == "AXImage");
     let title = unsafe { ax_control_title(element) };
     let value = unsafe { ax_get_string(element, "AXValue") };
     let description = unsafe { ax_get_string(element, "AXDescription") }
@@ -843,6 +871,7 @@ unsafe fn walk_ax_element(
                         && let Some(child_node) = unsafe {
                             walk_ax_element(
                                 child_ptr,
+                                is_finder,
                                 depth + 1,
                                 max_depth,
                                 remaining_budget,
@@ -1207,6 +1236,7 @@ impl MacOsBackend {
         let scan_depth = identity_scan_depth(max_depth);
         let mut visit_budget = max_nodes.saturating_mul(25).max(3000);
         let mut raw_truncated = false;
+        let is_finder = target.bundle_id.as_deref() == Some("com.apple.finder");
         let (window_title, window_bounds, roots) = if let Some(win) = root_window {
             let title = unsafe { ax_get_string(win.as_ptr(), "AXTitle") };
             let wb = unsafe { ax_get_bounds(win.as_ptr()) };
@@ -1214,6 +1244,7 @@ impl MacOsBackend {
             let node = unsafe {
                 walk_ax_element(
                     win.as_ptr(),
+                    is_finder,
                     0,
                     scan_depth,
                     &mut visit_budget,
@@ -1236,6 +1267,7 @@ impl MacOsBackend {
             let node = unsafe {
                 walk_ax_element(
                     ax_app.as_ptr(),
+                    is_finder,
                     0,
                     scan_depth,
                     &mut visit_budget,
@@ -1784,8 +1816,10 @@ impl PlatformBackend for MacOsBackend {
         }
 
         let role = unsafe { ax_get_string(hit.as_ptr(), "AXRole") };
-        let subrole = unsafe { ax_get_string(hit.as_ptr(), "AXSubrole") };
-        let identifier = unsafe { ax_get_string(hit.as_ptr(), "AXIdentifier") };
+        let finder_image = role.as_deref() == Some("AXImage")
+            && ns_running_app_for_pid(pid as u32)
+                .is_some_and(|app| app.bundle_id.as_deref() == Some("com.apple.finder"));
+        let (subrole, identifier) = ax_control_identity(hit.as_ptr(), finder_image);
         let title = unsafe { ax_control_title(hit.as_ptr()) }
             .or_else(|| unsafe { ax_get_string(hit.as_ptr(), "AXDescription") })
             .or_else(|| {

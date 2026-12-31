@@ -256,6 +256,7 @@ pub fn semantic_subrole_metadata(
 pub fn normalize_interactive_role(role: &str, subrole: Option<&str>) -> Option<&'static str> {
     if let Some(sub) = subrole {
         match sub {
+            "AXFinderItem" if role == "AXImage" => return Some("FileItem"),
             "AXSearchField" => return Some("SearchField"),
             "AXSwitch" => return Some("Switch"),
             "AXTabButton" => return Some("Tab"),
@@ -456,6 +457,7 @@ pub fn prune_ui_tree(
         None,
         max_depth,
         max_nodes,
+        &[],
         false,
     )
     .snapshot
@@ -475,6 +477,7 @@ pub fn extract_ui_tree(
     window_bounds: Option<Rect>,
     max_depth: usize,
     max_nodes: usize,
+    roles: &[String],
     raw_truncated: bool,
 ) -> ExtractedUiTree {
     let scan_depth = identity_scan_depth(max_depth);
@@ -482,6 +485,7 @@ pub fn extract_ui_tree(
         display_max_depth: max_depth,
         scan_max_depth: scan_depth,
         max_nodes,
+        roles,
         ..Default::default()
     };
     let mut overlays = Vec::new();
@@ -519,7 +523,7 @@ pub fn extract_ui_tree(
         max_depth,
         max_nodes,
         total_elements: walk.elements.len(),
-        truncated: walk.elements.len() < walk.all_fingerprints.len() || identity_scan_incomplete,
+        truncated: walk.display_truncated || identity_scan_incomplete,
         elements: walk.elements,
     };
 
@@ -534,10 +538,11 @@ pub fn extract_ui_tree(
 }
 
 #[derive(Default)]
-struct TreeWalk {
+struct TreeWalk<'a> {
     display_max_depth: usize,
     scan_max_depth: usize,
     max_nodes: usize,
+    roles: &'a [String],
     path: Vec<usize>,
     context: Vec<Arc<ContainerIdentity>>,
     elements: Vec<UiElementRef>,
@@ -545,9 +550,10 @@ struct TreeWalk {
     all_fingerprints: Vec<ElementFingerprint>,
     depth_exceeded: bool,
     node_limit_exceeded: bool,
+    display_truncated: bool,
 }
 
-impl TreeWalk {
+impl TreeWalk<'_> {
     fn visit(&mut self, node: &RawUiNode, depth: usize) {
         if !node.visible {
             return;
@@ -592,7 +598,11 @@ impl TreeWalk {
                 let fp = ElementFingerprint {
                     role: role.to_owned(),
                     subrole: subrole.clone(),
-                    identifier: sanitize_text(node.identifier.as_deref()),
+                    identifier: if role == "FileItem" {
+                        node.identifier.clone()
+                    } else {
+                        sanitize_text(node.identifier.as_deref())
+                    },
                     title: title.clone(),
                     description,
                     ancestor_context,
@@ -601,18 +611,22 @@ impl TreeWalk {
                     enabled: node.enabled,
                     tree_path: self.path.clone(),
                 };
-                if depth <= self.display_max_depth && self.elements.len() < self.max_nodes {
-                    self.elements.push(UiElementRef {
-                        ref_id: format!("@e{}", self.elements.len() + 1),
-                        role: role.to_owned(),
-                        subrole,
-                        title,
-                        value,
-                        center,
-                        bounds: node.bounds,
-                        enabled: node.enabled,
-                    });
-                    self.element_fingerprints.push(fp.clone());
+                if self.roles.is_empty() || self.roles.iter().any(|filter| filter == role) {
+                    if depth <= self.display_max_depth && self.elements.len() < self.max_nodes {
+                        self.elements.push(UiElementRef {
+                            ref_id: format!("@e{}", self.elements.len() + 1),
+                            role: role.to_owned(),
+                            subrole,
+                            title,
+                            value,
+                            center,
+                            bounds: node.bounds,
+                            enabled: node.enabled,
+                        });
+                        self.element_fingerprints.push(fp.clone());
+                    } else {
+                        self.display_truncated = true;
+                    }
                 }
                 self.all_fingerprints.push(fp);
             }
@@ -821,8 +835,7 @@ pub fn verify_target_in_live_tree<'a>(
                 .count();
             if id_total > 1 {
                 return Err(UiTreeError::TargetChanged(format!(
-                    "multiple controls ({id_total}) now share identifier '{}' in the live UI.",
-                    id.unwrap_or_default()
+                    "multiple controls ({id_total}) now share the expected identifier in the live UI."
                 )));
             }
             live.all_fingerprints
